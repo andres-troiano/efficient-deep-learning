@@ -1,0 +1,18 @@
+[build-system]
+requires = ["uv_build>=0.9.27,<0.10.0"]
+build-backend = "uv_build"
+
+[project]
+name = "efficient-deep-learning"
+version = "0.1.0"
+description = "Analytical and numerical tools for studying when efficient transformer inference is actually faster."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = []
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"

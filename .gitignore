@@ -1,0 +1,37 @@
+# Private working material and generated artifacts (repository root only)
+/internal/
+/artifacts/
+
+# Local environments, build output and caches
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# Secrets and local configuration
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Profiler output and raw generated traces
+*.nsys-rep
+*.ncu-rep
+*.qdrep
+*.sqlite
+*.pt.trace.json
+*.trace.json.gz
+
+# OS and editor files
+.DS_Store
+.idea/
+.vscode/
