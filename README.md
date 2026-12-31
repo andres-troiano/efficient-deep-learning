@@ -8,15 +8,23 @@ The repository currently contains an **analytical performance model** for dense 
 
 All reported numbers are analytical predictions from nominal hardware specifications, not measured GPU latency. The 0–10 µs overheads are illustrative assumptions, not A10 measurements, and the overhead margin is a sensitivity measure under the assumed hardware rates and overhead model. No model quality, training or hardware measurements are reported yet.
 
-- Methodology: [`docs/analytical_performance_model.md`](docs/analytical_performance_model.md)
-- Curated outputs: [`results/analytical/`](results/analytical/)
+The repository also contains an optional **PyTorch synthetic projection benchmark** with a local dry run, a labelled CPU smoke test and a prepared bounded Modal entry point for a future one-A10 pilot. It reuses the analytical shapes, identifiers and predictions, supports primary and separate diagnostic configurations, and has been validated locally only; no CUDA or remote Modal run has been executed.
+
+- Analytical methodology: [`docs/analytical_performance_model.md`](docs/analytical_performance_model.md)
+- Curated analytical outputs: [`results/analytical/`](results/analytical/)
+- Synthetic benchmark and future pilot: [`docs/synthetic_projection_benchmark.md`](docs/synthetic_projection_benchmark.md)
 
 ## Setup and tests
 
-Requires [uv](https://docs.astral.sh/uv/) and Python 3.12 or newer. The core package has no runtime dependencies; `pytest` and `matplotlib` are development/analysis dependencies. No GPU, model files, credentials or network access at runtime are required for the model, tests or experiment.
+Requires [uv](https://docs.astral.sh/uv/) and Python 3.12 or newer. The core package has no runtime dependencies; `pytest` and `matplotlib` are development/analysis dependencies. PyTorch and Modal are optional extras (`benchmark` and `pilot`) imported lazily. No GPU, model files, credentials or network access at runtime are required for the analytical model, tests, dry run or CPU smoke test.
 
 ```bash
+# Analytical-only environment and tests (PyTorch/Modal tests skip when extras are absent)
 uv sync
+uv run pytest
+
+# Optional benchmark environment (PyTorch; CPU smoke and benchmark tests)
+uv sync --extra benchmark
 uv run pytest
 ```
 
@@ -26,14 +34,26 @@ Reproduce the curated CSVs and figures (written to `results/analytical/` as cano
 uv run python experiments/analytical_performance_model.py
 ```
 
-The experiment is deterministic and rerunnable without private inputs.
+The analytical experiment is deterministic and rerunnable without private inputs.
+
+Local synthetic benchmark validation (no GPU or credentials required):
+
+```bash
+# Pilot dry run: writes a unique directory under artifacts/dry_runs/
+uv run python experiments/synthetic_projection_benchmark.py dry-run
+
+# Tiny labelled CPU smoke test (not GPU evidence): writes under artifacts/cpu_smoke/
+uv run python experiments/synthetic_projection_benchmark.py cpu-smoke
+```
+
+The future bounded Modal pilot is prepared in `experiments/modal_a10_pilot.py` and has not been run here; see the [synthetic benchmark documentation](docs/synthetic_projection_benchmark.md) for its bounds, environment, source inclusion and unverified items.
 
 ## Repository map
 
 | Path | Contents |
 |---|---|
-| `src/efficient_deep_learning/` | Reusable analytical code. `projections.py`: exact weight, FLOP and logical-traffic counts, reductions and break-even thresholds. `roofline.py`: hardware description, per-product Roofline timing, speedup predictors, overhead margins and workload crossovers. |
-| `experiments/` | Runnable studies. `analytical_performance_model.py` generates the primary grid, diagnostic grid, overhead sensitivity and figures (SVG plus PNG copies). |
+| `src/efficient_deep_learning/` | Reusable code. `projections.py` and `roofline.py`: analytical counts, thresholds, Roofline timing and speedup predictors. `synthetic_projection.py`: benchmark planning, schedules, rotation and memory estimates (pure Python). `projection_benchmark.py`: optional PyTorch operators, preparation, untimed sanity check and CUDA event/CPU smoke timing. `benchmark_results.py`: analytical linkage, summaries and run outputs. |
+| `experiments/` | `analytical_performance_model.py` (primary/diagnostic analytical grids, overhead sensitivity, figures) and `synthetic_projection_benchmark.py` (`dry-run`, `cpu-smoke`, `cuda-run` CLI). `modal_a10_pilot.py` is the optional future Modal entry point, not invoked locally. |
 | `docs/` | Public methods and reproduction notes. |
 | `results/analytical/` | Curated analytical outputs: `primary_predictions.csv`, `product_breakdown.csv`, `overhead_sensitivity.csv`, `diagnostic_predictions.csv` and `figures/*.svg`. |
-| `tests/` | Automated checks for the analytical model and experiment outputs. |
+| `tests/` | Automated checks for the analytical model, benchmark planning/operators/scheduling/budget/summaries, dry run and optional Modal definition (CUDA test marked and skipped without CUDA). |
