@@ -4,31 +4,36 @@
 
 ## Status
 
-Repository scaffold only. There are no experimental results yet. Reusable analytical and numerical code, experiments, method notes and curated findings will be added as the work produces them.
+The repository currently contains an **analytical performance model** for dense and low-rank projections, applied to the Pythia-1B MLP expansion projection ($K = 2048 \to N = 8192$, BF16) on a nominal NVIDIA A10 BF16 dense configuration. It predicts operation counts, logical traffic, arithmetic intensity, break-even ranks, nominal Roofline times and projection speedups for 36 configurations (six workloads, one dense baseline and five factored ranks each), with a sensitivity analysis for hypothetical per-product overheads of 0, 2, 4 and 10 µs.
+
+All reported numbers are analytical predictions from nominal hardware specifications, not measured GPU latency. The 0–10 µs overheads are illustrative assumptions, not A10 measurements. No model quality, training or hardware measurements are reported yet.
+
+- Methodology: [`docs/analytical_performance_model.md`](docs/analytical_performance_model.md)
+- Curated outputs: [`results/analytical/`](results/analytical/)
 
 ## Setup and tests
 
-Requires [uv](https://docs.astral.sh/uv/) and Python 3.12 or newer. No GPU, network access at runtime, model files or credentials are needed to import the package or run the tests.
+Requires [uv](https://docs.astral.sh/uv/) and Python 3.12 or newer. The core package has no runtime dependencies; `pytest` and `matplotlib` are development/analysis dependencies. No GPU, model files, credentials or network access at runtime are required for the model, tests or experiment.
 
 ```bash
 uv sync
 uv run pytest
 ```
 
-The package can also be imported directly after syncing:
+Reproduce the curated CSVs and figures (written to `results/analytical/`):
 
 ```bash
-uv run python -c "import efficient_deep_learning; print(efficient_deep_learning.__version__)"
+uv run python experiments/analytical_performance_model.py
 ```
+
+The experiment is deterministic and rerunnable without private inputs.
 
 ## Repository map
 
 | Path | Contents |
 |---|---|
-| `src/efficient_deep_learning/` | Reusable analytical and numerical code, independent of device selection, storage and job submission. |
-| `experiments/` | Runnable studies and scripts. |
+| `src/efficient_deep_learning/` | Reusable analytical code. `projections.py`: exact weight, FLOP and logical-traffic counts, reductions and break-even thresholds. `roofline.py`: hardware description, per-product Roofline timing, speedup predictors, overhead margins and workload crossovers. |
+| `experiments/` | Runnable studies. `analytical_performance_model.py` generates the primary grid, overhead sensitivity and figures. |
 | `docs/` | Public methods and reproduction notes. |
-| `results/` | Curated findings, summaries and figures. |
-| `tests/` | Automated checks for public code. |
-
-These locations are populated as they become useful rather than kept as empty placeholders.
+| `results/analytical/` | Curated analytical outputs: `primary_predictions.csv`, `product_breakdown.csv`, `overhead_sensitivity.csv` and `figures/*.svg`. |
+| `tests/` | Automated checks for the analytical model and experiment outputs. |
