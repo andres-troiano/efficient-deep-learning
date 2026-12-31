@@ -3,6 +3,7 @@
 import pytest
 
 from efficient_deep_learning.projections import (
+    compare_projection,
     dense_projection_counts,
     factored_projection_counts,
 )
@@ -511,3 +512,155 @@ def test_speedup_pair_validation() -> None:
         arithmetic_intensity("1", 2)
     with pytest.raises(ValueError, match="logical_bytes"):
         arithmetic_intensity(1, 0)
+
+
+def test_diagnostic_configurations_predict_opposite_directions_at_rank_1600() -> None:
+    expected = {
+        (224, 512): 2.45570,
+        (256, 512): 2.53688,
+        (224, 1600): 0.98332,
+        (256, 1600): 1.01472,
+    }
+    for (rows, rank), reference in expected.items():
+        dense = dense_projection_counts(rows, 2048, 8192, 2)
+        factored = factored_projection_counts(rows, 2048, 8192, rank, 2)
+        predictions = predict_speedups(dense, factored, NOMINAL_A10_BF16)
+        assert predictions.roofline_zero_overhead == pytest.approx(reference, abs=1e-5)
+
+    # FLOP-only speedups are rank-specific: 3.2 at r=512 and 1.024 at r=1600.
+    for rows in (224, 256):
+        dense = dense_projection_counts(rows, 2048, 8192, 2)
+        assert flop_only_speedup(
+            dense, factored_projection_counts(rows, 2048, 8192, 512, 2)
+        ) == pytest.approx(3.2, rel=1e-12)
+        assert flop_only_speedup(
+            dense, factored_projection_counts(rows, 2048, 8192, 1600, 2)
+        ) == pytest.approx(1.024, rel=1e-12)
+
+    dense_224 = dense_projection_counts(224, 2048, 8192, 2)
+    dense_256 = dense_projection_counts(256, 2048, 8192, 2)
+    factored_224 = factored_projection_counts(224, 2048, 8192, 1600, 2)
+    factored_256 = factored_projection_counts(256, 2048, 8192, 1600, 2)
+
+    assert model_projection_timing(dense_224, NOMINAL_A10_BF16).limiting_resources == ("memory",)
+    assert model_projection_timing(dense_256, NOMINAL_A10_BF16).limiting_resources == ("compute",)
+    assert model_projection_timing(factored_224, NOMINAL_A10_BF16).limiting_resources == (
+        "memory",
+        "memory",
+    )
+    assert model_projection_timing(factored_256, NOMINAL_A10_BF16).limiting_resources == (
+        "memory",
+        "compute",
+    )
+
+    predictions_224 = predict_speedups(dense_224, factored_224, NOMINAL_A10_BF16)
+    predictions_256 = predict_speedups(dense_256, factored_256, NOMINAL_A10_BF16)
+
+    # M=224: FLOP-only predicts a gain (1.024 > 1) while the nominal Roofline
+    # predicts a loss (0.98332 < 1) because logical traffic is 1.70% higher.
+    assert predictions_224.flop_only == pytest.approx(1.024)
+    assert predictions_224.roofline_zero_overhead == pytest.approx(0.98332, abs=1e-5)
+    assert predictions_224.roofline_zero_overhead < 1.0 < predictions_224.flop_only
+    assert not predictions_224.factored_faster_at_zero_overhead
+    assert overhead_margin_s(dense_224, factored_224, NOMINAL_A10_BF16) < 0
+
+    # M=256: the same rank is predicted to help (1.01472 > 1) but by much less
+    # than FLOP-only claims, and its nominal margin is under one microsecond.
+    assert predictions_256.roofline_zero_overhead == pytest.approx(1.01472, abs=1e-5)
+    assert predictions_256.flop_only == pytest.approx(1.024)
+    assert 1.0 < predictions_256.roofline_zero_overhead < predictions_256.flop_only
+    assert predictions_256.factored_faster_at_zero_overhead
+    assert overhead_margin_s(dense_256, factored_256, NOMINAL_A10_BF16) == pytest.approx(
+        0.9968e-6, abs=1e-9
+    )
+
+    # Logical traffic is higher for r=1600 at both workloads (crossover is 122.88).
+    assert compare_projection(224, 2048, 8192, 1600, 2).logical_traffic_reduction.relative < 0
+    assert compare_projection(256, 2048, 8192, 1600, 2).logical_traffic_reduction.relative < 0
+    assert compare_projection(1, 2048, 8192, 1600, 2).logical_traffic_workload_crossover == pytest.approx(
+        122.88
+    )
+
+    dense_crossing = compute_memory_workload_crossover(2048, 8192, NOMINAL_A10_BF16)
+    assert dense_crossing is not None and 224.0 < dense_crossing < 256.0
+    second_crossing = compute_memory_workload_crossover(1600, 8192, NOMINAL_A10_BF16)
+    first_crossing = compute_memory_workload_crossover(2048, 1600, NOMINAL_A10_BF16)
+    assert second_crossing is not None and first_crossing is not None
+    assert second_crossing < 256.0 < first_crossing
+
+
+def test_rank_512_non_monotonic_speedup_and_four_nominal_regimes() -> None:
+    k, n, rank, bpe = 2048, 8192, 512, 2
+    dense_crossing = compute_memory_workload_crossover(k, n, NOMINAL_A10_BF16)
+    first_crossing = compute_memory_workload_crossover(k, rank, NOMINAL_A10_BF16)
+    second_crossing = compute_memory_workload_crossover(rank, n, NOMINAL_A10_BF16)
+    assert dense_crossing is not None and first_crossing is not None and second_crossing is not None
+    assert dense_crossing == pytest.approx(238.6835112582164, rel=1e-12)
+    assert second_crossing == pytest.approx(366.9987814493585, rel=1e-9)
+    assert first_crossing == pytest.approx(423.981450811527, rel=1e-9)
+    assert dense_crossing < second_crossing < first_crossing
+
+    # Four regimes, in order: all memory; dense compute / both factors memory;
+    # dense and second factor compute / first factor memory; all compute.
+    regimes = {
+        1: (("memory",), ("memory", "memory")),
+        300: (("compute",), ("memory", "memory")),
+        400: (("compute",), ("memory", "compute")),
+        424: (("compute",), ("compute", "compute")),
+        2048: (("compute",), ("compute", "compute")),
+    }
+    for rows, (dense_resources, factored_resources) in regimes.items():
+        dense_timing = model_projection_timing(
+            dense_projection_counts(rows, k, n, bpe), NOMINAL_A10_BF16
+        )
+        factored_timing = model_projection_timing(
+            factored_projection_counts(rows, k, n, rank, bpe), NOMINAL_A10_BF16
+        )
+        assert dense_timing.limiting_resources == dense_resources
+        assert factored_timing.limiting_resources == factored_resources
+
+    def speedup(rows: int) -> float:
+        return predict_speedups(
+            dense_projection_counts(rows, k, n, bpe),
+            factored_projection_counts(rows, k, n, rank, bpe),
+            NOMINAL_A10_BF16,
+        ).roofline_zero_overhead
+
+    # Decreasing while all products are memory-bound.
+    decreasing = [speedup(rows) for rows in (1, 50, 100, 200, 238)]
+    assert all(a > b for a, b in zip(decreasing, decreasing[1:]))
+
+    # Minimum at the dense ridge crossing (continuous value and integer grid).
+    assert speedup(238) < speedup(239)
+    dense_time = roofline_time(
+        2.0 * dense_crossing * k * n,
+        bpe * (dense_crossing * k + k * n + dense_crossing * n),
+        NOMINAL_A10_BF16,
+    )
+    first_time = roofline_time(
+        2.0 * dense_crossing * k * rank,
+        bpe * (dense_crossing * k + k * rank + dense_crossing * rank),
+        NOMINAL_A10_BF16,
+    )
+    second_time = roofline_time(
+        2.0 * dense_crossing * rank * n,
+        bpe * (dense_crossing * rank + rank * n + dense_crossing * n),
+        NOMINAL_A10_BF16,
+    )
+    assert dense_time / (first_time + second_time) == pytest.approx(
+        2.423444577979107, rel=1e-9
+    )
+
+    # Increasing through the remaining mixed regimes up to the FLOP-only plateau.
+    increasing = [speedup(rows) for rows in (239, 300, 367, 368, 400, 423, 424)]
+    assert all(a < b for a, b in zip(increasing, increasing[1:]))
+    flop_limit = k * n / (rank * (k + n))
+    assert flop_limit == pytest.approx(3.2)
+    for rows in (424, 512, 2048):
+        assert speedup(rows) == pytest.approx(flop_limit, rel=1e-12)
+
+    # Small-M limit approaches the same FLOP-only value for a different reason:
+    # weight-dominated logical traffic has ratio KN / (r(K+N)).
+    assert speedup(1) == pytest.approx(3.195089, abs=1e-6)
+    assert speedup(1) < flop_limit
+    assert k * n / (rank * (k + n)) == pytest.approx(flop_limit)

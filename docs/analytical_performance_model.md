@@ -6,7 +6,7 @@ Everything here is analytical. The numbers are predictions from nominal hardware
 
 ## Motivating projection
 
-The motivating workload is the first MLP expansion projection of a Pythia-1B transformer block. Its configuration expands $K = 2048$ input features to $N = 8192$ features, a factor of four, in each of 16 blocks ([Pythia-1B model card](https://huggingface.co/EleutherAI/pythia-1b)). The same model is used throughout the repository's first study; no weights or datasets are downloaded or evaluated here.
+The motivating workload is the first MLP expansion projection of a Pythia-1B transformer block. Its configuration expands $K = 2048$ input features (`hidden_size`) to $N = 8192$ features (`intermediate_size`), a factor of four, in each of 16 blocks (`num_hidden_layers`) ([Pythia-1B configuration](https://huggingface.co/EleutherAI/pythia-1b/blob/main/config.json)). The same model is used throughout the repository's first study; no weights or datasets are downloaded or evaluated here.
 
 We analyze one projection in isolation. Let $M$ be the number of rows processed in a call:
 
@@ -218,6 +218,45 @@ Because the factored path pays one extra per-product overhead, the speedup excee
 
 The experiment includes a sensitivity analysis for hypothetical per-product overheads of 0, 2, 4 and 10 µs. **These values are illustrative assumptions, not measurements on an A10.** At $M = 1$, $r = 1536$, the nominal zero-overhead advantage is only $1.0664\times$ with a margin of $3.485$ µs, so a hypothetical 4 µs per-product overhead reverses it to $0.9915\times$. At $M = 1024$, $r = 1536$, the margin is $17.180$ µs and the same 4 µs overhead leaves a predicted speedup of $1.0496\times$. The overhead margin for every primary grid point is recorded in [`primary_predictions.csv`](../results/analytical/primary_predictions.csv).
 
+**Scope of the nominal margin.** The overhead margin describes sensitivity under the assumed nominal hardware rates and the stated per-product overhead model. It is not a measured launch cost, a hardware-independent threshold or a guarantee of speedup. Actual performance, and the overhead a factored projection can tolerate, also depends on kernel efficiency, cache behavior, scheduling, occupancy, memory hierarchy and other implementation effects. A positive margin means only that a well-implemented factored path could win if effective rates and overheads stay close to the model's assumptions; a negative margin is a prediction of loss under those assumptions, not an empirical result.
+
+## Non-monotonic nominal speedup versus workload
+
+Even with zero fixed overhead, the nominal Roofline speedup is not monotonic in workload $M$. For $K = 2048$, $N = 8192$, $r = 512$, BF16 and the nominal A10 rates, the dense product and the two factored products cross the ridge point at different workloads, creating four regimes.
+
+The three products have different large-$M$ arithmetic-intensity ceilings, $2\,\text{in}\times\text{out} / \bigl(b(\text{in}+\text{out})\bigr)$: $1638.4$ FLOPs/byte for dense $XW$, $481.9$ for the second factor $ZB$ ($512 \times 8192$), and $409.6$ for the first factor $XA$ ($2048 \times 512$). Using the workload-crossing formula from the previous section with the existing implementation gives the transition points in the table below.
+
+| Regime | $M$ range (rows) | Dense $XW$ | First $XA$ | Second $ZB$ | Nominal zero-overhead speedup $S(M)$ |
+|---|---|---:|---:|---:|---|
+| 1 | $M < 238.68$ | memory | memory | memory | $\displaystyle \frac{KN + M(K+N)}{r(K+N) + M(K+N+2r)}$: strictly decreasing |
+| 2 | $238.68 < M < 367.00$ | compute | memory | memory | $\displaystyle \frac{2MKN/P}{(b/BW)\left[r(K+N) + M(K+N+2r)\right]}$: increasing |
+| 3 | $367.00 < M < 423.98$ | compute | memory | compute | $\displaystyle \frac{2MKN/P}{(2MrN/P) + (b/BW)\left[Kr + M(K+r)\right]}$: increasing |
+| 4 | $M \ge 423.98$ | compute | compute | compute | $\displaystyle \frac{KN}{r(K+N)} = 3.2000$: constant |
+
+Why the speedup decreases, bottoms out and then recovers:
+
+- **Regime 1 (all products memory-bound).** Both paths are limited by logical traffic, so the speedup is the ratio of dense to factored logical bytes. Because $r = 512 < KN/(K+N) = 1638.4$, the factored traffic grows faster with $M$ than the dense traffic, and $S(M)$ decreases strictly as $M$ increases. In the limit $M \to 0$, $S(0) = KN / [r(K+N)] = 3.2000$.
+- **Regime 2 (dense compute-bound, both factors memory-bound).** Above $M = 238.68$ the dense time is $T_{\text{dense}} = 2MKN/P$, which has no positive intercept in $M$. The factored time is still a memory-bound linear function of $M$ with a positive intercept from the factored weights, $br(K+N)/BW$. A ratio of the form $\alpha M / (C + D M)$ with $C > 0$ increases with $M$. The Roofline time is continuous at the ridge crossing, so the slope changes sign there: the speedup reaches its minimum near the dense ridge crossing, $2.4234$ at $M = 238.68$ in the continuous model (on integer workloads the minimum is $2.4249$ at $M = 238$).
+- **Regime 3 (dense and second factor compute-bound, first factor memory-bound).** At $M = 367.00$ the second factor crosses the ridge; its Roofline time is continuous there. The factored time is still linear in $M$ with a positive intercept from the first factor's weight traffic, $bKr/BW$, so the speedup keeps increasing, reaching $3.2000$ at $M = 423.98$, where the first factor also becomes compute-bound.
+- **Regime 4 (all products compute-bound).** For $M \ge 423.98$ every time is proportional to its FLOP count, and the predicted speedup equals the FLOP-only value $KN/[r(K+N)] = 3.2000$ exactly.
+
+**Why the small- and large-workload limits approximately coincide.** At $M \to 0$ both paths are memory-bound, but logical traffic is dominated by the weight matrices, so the ratio tends to the weight-traffic ratio $KN/[r(K+N)] = 3.2000$. At $M \ge 423.98$ both paths are compute-bound, so the ratio equals the FLOP ratio $KN/[r(K+N)] = 3.2000$. The two limits agree because FLOP counts are $2M$ times the weight element count while weight-dominated logical traffic is proportional to the same weight element count. The agreement is approximate at finite small $M$: at $M = 1$ the activation and intermediate terms reduce the nominal speedup slightly to $3.1951$. Between these endpoints the different ridge crossings produce the dip; the predicted profile is a property of the nominal model, not a claim about measured GPU speedup. For other ranks the crossing order shifts (for example, dense $238.68$, second factor $248.33$, first factor $273.17$ for $r = 1536$), but the same mechanism applies while every product is above the ridge at large $M$.
+
+## Diagnostic configurations near the dense ridge crossing
+
+To probe predictor disagreement near the nominal dense memory/compute transition ($M^\ast \approx 238.68$), a separate diagnostic grid uses $M \in \{224, 256\}$ with a dense baseline and factored ranks $512$ and $1600$ at each workload, giving six configurations. They are computed with the same analytical functions and schema as the primary grid and stored separately in [`diagnostic_predictions.csv`](../results/analytical/diagnostic_predictions.csv). The 36 primary configurations are unchanged. These diagnostic workloads are candidate future evaluation shapes near the transition, not empirical calibration data, and they do not alter the primary experimental design.
+
+Dense baselines: at $M = 224$ dense is nominally memory-bound (arithmetic intensity $197.06$ FLOPs/byte, $63.57$ µs); at $M = 256$ dense is nominally compute-bound ($221.41$ FLOPs/byte, $68.72$ µs).
+
+| $M$ | Rank $r$ | FLOP-only | Nominal Roofline (zero overhead) | Limiting resources: dense; $XA$, $ZB$ | Factored logical-traffic reduction | Overhead margin |
+|---:|---:|---:|---:|---|---:|---:|
+| 224 | 512 | 3.20000 | 2.45570 | memory; memory, memory | $+59.28\%$ | 37.68 µs |
+| 256 | 512 | 3.20000 | 2.53688 | compute; memory, memory | $+58.11\%$ | 41.63 µs |
+| 224 | 1600 | 1.02400 | 0.98332 | memory; memory, memory | $-1.70\%$ | $-1.08$ µs |
+| 256 | 1600 | 1.02400 | 1.01472 | compute; memory, compute | $-2.20\%$ | $+1.00$ µs |
+
+At $M = 224$, $r = 1600$ the two predictors disagree qualitatively. Rank $1600$ is below the weight/FLOP threshold $1638.4$, so FLOP-only predicts a $1.024\times$ gain. However, all three products are nominally memory-bound at $M = 224$, and $M$ exceeds the logical-traffic crossover for this rank, $M^\ast = 122.88$ rows, so factored logical traffic is $1.70\%$ higher than dense. The nominal zero-overhead Roofline speedup is therefore $0.98332 < 1$: slightly slower despite fewer FLOPs. At $M = 256$ the direction for the same rank reverses. The dense product has crossed the ridge at $238.68$ rows and the second factor at $246.74$ rows, while the first factor remains memory-bound (it crosses at $271.24$). The dense compute time now grows faster with $M$ than the partly memory-bound factored time, so the nominal speedup rises to $1.01472 > 1$, even though factored logical traffic is still $2.20\%$ higher. The predicted advantage is small and the nominal margin is only $1.00$ µs, so a small per-product overhead or lower effective kernel efficiency could erase it. For $r = 512$ at the same workloads, logical traffic is much lower than dense and both factored products remain memory-bound at $M = 224$ and $256$ (the factors cross at $367.00$ and $423.98$ rows, while the dense product crosses at $238.68$ and is compute-bound at $256$); the nominal speedup rises from $2.45570$ to $2.53688$ while remaining below the FLOP-only value $3.2$.
+
 ## Worked example: $M = 1024$, $r = 1536$ (BF16)
 
 Inputs: $K = 2048$, $N = 8192$, $M = 1024$, $r = 1536$, $b = 2$, nominal A10 BF16 dense hardware.
@@ -292,7 +331,7 @@ The weight/FLOP threshold is constant at $1638.4$, while the logical-traffic thr
 
 ![Predicted projection speedup](../results/analytical/figures/predicted_speedup.svg)
 
-Panel (a) compares FLOP-only speedups (dashed horizontal lines) with nominal zero-overhead Roofline speedups (solid curves) for $r = 512, 1024, 1536$. At small workloads all three products are memory-bound, so the Roofline speedup is slightly below the FLOP-only value. At intermediate workloads the dense product crosses the ridge first (at $M \approx 239$), while the factored products cross later (at $M \approx 248$–$273$ for $r = 1536$ and $367$–$424$ for $r = 512$). While at least one factored product remains memory-bound, the Roofline speedup dips further below the FLOP-only value. Once all products are compute-bound (on the primary grid, $M \ge 512$), the Roofline curve rejoins the FLOP-only value. Panel (b) shows the effect of hypothetical per-product fixed overheads (0, 2, 4 and 10 µs, marked with dots) for four representative configurations; these overheads are illustrative assumptions and not A10 measurements. At $M = 1$, $r = 1536$, the nominal advantage is already reversed at 4 µs per product.
+Panel (a) compares rank-specific FLOP-only speedups (dashed horizontal lines: $3.2$ for $r = 512$, $1.6$ for $r = 1024$, and $1.0667$ for $r = 1536$) with nominal zero-overhead Roofline speedups (solid curves) for the same ranks. The vertical dotted line marks the dense ridge crossing at $M \approx 238.7$ rows; the $r = 512$ curve reaches its nominal minimum there, about $2.423$ on the continuous curve (the integer-workload minimum is $2.4249$ at $M = 238$), as derived in [Non-monotonic nominal speedup versus workload](#non-monotonic-nominal-speedup-versus-workload). At small workloads all three products are memory-bound, so the Roofline speedup is slightly below the FLOP-only value. While the dense product is compute-bound but at least one factored product remains memory-bound, the Roofline speedup dips further below the FLOP-only value. Once all products are compute-bound (on the primary grid, $M \ge 512$), the Roofline curve rejoins the FLOP-only value. Panel (b) shows the effect of hypothetical per-product fixed overheads (0, 2, 4 and 10 µs, marked with dots) for four representative configurations; these overheads are illustrative assumptions and not A10 measurements. At $M = 1$, $r = 1536$, the nominal advantage is already reversed at 4 µs per product.
 
 ## Limitations
 
@@ -318,13 +357,19 @@ uv run pytest
 The experiment is deterministic, uses no private inputs and writes the curated outputs under `results/analytical/`:
 
 - `primary_predictions.csv` — 36 primary configurations (one dense baseline and five factored ranks for each of six workloads);
-- `product_breakdown.csv` — individual product counts, intensities, limiting resources and times;
+- `product_breakdown.csv` — individual product counts, intensities, limiting resources and times for the primary grid;
 - `overhead_sensitivity.csv` — the 30 factored primary configurations at illustrative per-product overheads of 0, 2, 4 and 10 µs;
-- `figures/*.svg` — the four figures shown above.
+- `diagnostic_predictions.csv` — six separate diagnostic configurations near the dense ridge crossing ($M \in \{224, 256\}$, dense baseline plus ranks 512 and 1600);
+- `figures/*.svg` — the four figures shown above (canonical SVG outputs).
+
+The same Matplotlib figure objects are also exported at 250 DPI with a white background as PNG copies under `artifacts/figures/` (outside version control; override with `--png-dir`).
 
 ## References
 
-1. S. Williams, A. Waterman and D. Patterson, "Roofline: An Insightful Visual Performance Model for Multicore Architectures," *Communications of the ACM* 52(4), 65–76, 2009. DOI: [10.1145/1498765.1498785](https://doi.org/10.1145/1498765.1498785).
-2. NVIDIA, "A10 Tensor Core GPU" product page and tensor-core GPU datasheet, [nvidia.com/en-us/data-center/products/a10-gpu](https://www.nvidia.com/en-us/data-center/products/a10-gpu/). Specification values used here: 24 GB GDDR6, 600 GB/s memory bandwidth and 125 TFLOP/s dense BF16 Tensor Core peak (250 TFLOP/s with sparsity).
+Web references were checked against the original pages on 2026-12-31.
+
+1. S. Williams, A. Waterman and D. Patterson, "Roofline: An Insightful Visual Performance Model for Multicore Architectures," *Communications of the ACM* 52(4), 65–76, April 2009. DOI: [10.1145/1498765.1498785](https://doi.org/10.1145/1498765.1498785) (bibliographic details verified through Crossref).
+2. NVIDIA, "A10 Tensor Core GPU" product page and technical specifications, [nvidia.com/en-us/data-center/products/a10-gpu](https://www.nvidia.com/en-us/data-center/products/a10-gpu/). Verified values used here: 24 GB GDDR6, 600 GB/s memory bandwidth, and 125 TFLOP/s dense BF16 (BFLOAT16) Tensor Core throughput, with 250 TFLOP/s listed with sparsity.
 3. NVIDIA, "Matrix Multiplication Background User's Guide," NVIDIA Deep Learning Performance documentation, [docs.nvidia.com/deeplearning/performance/dl-performance-matrix-multiplication](https://docs.nvidia.com/deeplearning/performance/dl-performance-matrix-multiplication/index.html).
-4. EleutherAI, "Pythia-1B" model card and configuration, [huggingface.co/EleutherAI/pythia-1b](https://huggingface.co/EleutherAI/pythia-1b).
+4. EleutherAI, "Pythia-1B" model card and configuration, [huggingface.co/EleutherAI/pythia-1b](https://huggingface.co/EleutherAI/pythia-1b) and [`config.json`](https://huggingface.co/EleutherAI/pythia-1b/blob/main/config.json). Verified configuration values: `hidden_size` 2048, `intermediate_size` 8192, `num_hidden_layers` 16.
+5. Berkeley Lab, "The Roofline Model: Visualizing and Optimizing Performance," Applied Mathematics and Computational Research Division, [amcr.lbl.gov/departments/computer-science-department/ppan/roofline-performance-model](https://amcr.lbl.gov/departments/computer-science-department/ppan/roofline-performance-model/). Practical overview of the Roofline model developed by Berkeley Lab's Samuel Williams; the peer-reviewed reference is item 1.

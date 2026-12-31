@@ -8,6 +8,9 @@ to one transformer MLP expansion projection with Pythia-1B dimensions
 Nothing is executed on a GPU and no empirical parameters are fitted. The primary
 grid contains 36 configurations: for each of six workload sizes M, one dense
 baseline and five factored variants at ranks 512, 768, 1024, 1280 and 1536.
+A separate diagnostic grid of six configurations (M in {224, 256}, dense baseline
+plus ranks 512 and 1600 at each workload) probes predictor disagreement near the
+nominal dense memory/compute transition; it is not part of the primary design.
 Per-product fixed overheads of 0, 2, 4 and 10 microseconds are illustrative
 assumptions only; they have not been measured on an A10.
 
@@ -18,7 +21,13 @@ Outputs (written under ``results/analytical`` by default):
 * ``product_breakdown.csv``: one row per individual matrix product (66 rows).
 * ``overhead_sensitivity.csv``: the 30 factored primary configurations at each
   illustrative per-product overhead (120 rows).
-* ``figures/*.svg``: four analytical figures.
+* ``diagnostic_predictions.csv``: the six diagnostic configurations near the
+  dense ridge crossing, using the same schema as the primary predictions.
+* ``figures/*.svg``: four analytical figures (canonical SVG outputs).
+
+Each figure is also exported from the same Matplotlib figure object as a
+250 DPI PNG with a white background under ``artifacts/figures`` (ignored by
+Git; override with ``--png-dir``).
 
 Run with::
 
@@ -46,10 +55,12 @@ from efficient_deep_learning.roofline import (
     overhead_margin_s,
     predict_speedups,
     ridge_point,
+    roofline_time,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_OUTPUT_DIR = REPO_ROOT / "results" / "analytical"
+DEFAULT_PNG_DIR = REPO_ROOT / "artifacts" / "figures"
 
 # Motivating projection: Pythia-1B MLP expansion (K = 2048 -> N = 8192).
 IN_FEATURES = 2048
@@ -60,6 +71,13 @@ HARDWARE = NOMINAL_A10_BF16
 # Primary grid from the first study design.
 WORKLOAD_ROWS = (1, 8, 128, 512, 1024, 2048)
 RANKS = (512, 768, 1024, 1280, 1536)
+
+# Separate diagnostic grid near the nominal dense memory/compute transition.
+# These are candidate future evaluation shapes, not calibration data.
+DIAGNOSTIC_WORKLOAD_ROWS = (224, 256)
+DIAGNOSTIC_RANKS = (512, 1600)
+
+PNG_DPI = 250
 
 # Illustrative assumptions, not A10 measurements.
 ILLUSTRATIVE_PER_PRODUCT_OVERHEADS_US = (0.0, 2.0, 4.0, 10.0)
@@ -332,10 +350,11 @@ def _comparison_fields(
     }
 
 
-def build_primary_rows() -> list[dict[str, object]]:
-    """Return the 36 primary configurations (6 dense baselines + 30 factored)."""
+def _build_rows(
+    workloads: tuple[int, ...], ranks: tuple[int, ...]
+) -> list[dict[str, object]]:
     rows: list[dict[str, object]] = []
-    for workload in WORKLOAD_ROWS:
+    for workload in workloads:
         dense = dense_projection_counts(
             workload, IN_FEATURES, OUT_FEATURES, BYTES_PER_ELEMENT
         )
@@ -348,7 +367,7 @@ def build_primary_rows() -> list[dict[str, object]]:
                 dense_timing=dense_timing,
             )
         )
-        for rank in RANKS:
+        for rank in ranks:
             comparison = compare_projection(
                 workload, IN_FEATURES, OUT_FEATURES, rank, BYTES_PER_ELEMENT
             )
@@ -362,6 +381,20 @@ def build_primary_rows() -> list[dict[str, object]]:
             row.update(_comparison_fields(comparison, dense_timing, factored_timing))
             rows.append(row)
     return rows
+
+
+def build_primary_rows() -> list[dict[str, object]]:
+    """Return the 36 primary configurations (6 dense baselines + 30 factored)."""
+    return _build_rows(WORKLOAD_ROWS, RANKS)
+
+
+def build_diagnostic_rows() -> list[dict[str, object]]:
+    """Return the six diagnostic configurations (2 dense baselines + 4 factored).
+
+    The diagnostic grid is separate from the primary grid and uses the same
+    analytical functions and output schema.
+    """
+    return _build_rows(DIAGNOSTIC_WORKLOAD_ROWS, DIAGNOSTIC_RANKS)
 
 
 def build_product_rows() -> list[dict[str, object]]:
@@ -526,13 +559,30 @@ def _style_workload_axis(ax, plt) -> None:
     ax.set_xlabel("Workload rows $M$ (batch × tokens in prefill, active sequences in decode)")
 
 
-def _save_svg(fig, path: Path, plt) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(path, format="svg", metadata={"Date": None})
+def _save_figure(
+    fig, stem: str, figure_dir: Path, png_dir: Path, plt
+) -> tuple[Path, Path]:
+    """Save one Matplotlib figure as canonical SVG and a 250 DPI white-bg PNG."""
+    figure_dir.mkdir(parents=True, exist_ok=True)
+    png_dir.mkdir(parents=True, exist_ok=True)
+    svg_path = figure_dir / f"{stem}.svg"
+    png_path = png_dir / f"{stem}.png"
+    fig.savefig(svg_path, format="svg", metadata={"Date": None})
+    fig.savefig(
+        png_path,
+        format="png",
+        dpi=PNG_DPI,
+        facecolor="white",
+        edgecolor="none",
+        transparent=False,
+    )
     plt.close(fig)
+    return svg_path, png_path
 
 
-def plot_arithmetic_intensity(plt, figure_dir: Path) -> None:
+def plot_arithmetic_intensity(
+    plt, figure_dir: Path, png_dir: Path
+) -> tuple[Path, Path]:
     import numpy as np
 
     ridge = ridge_point(HARDWARE)
@@ -640,10 +690,10 @@ def plot_arithmetic_intensity(plt, figure_dir: Path) -> None:
     ax.set_title("Arithmetic intensity versus workload: dense and factored products", loc="left")
     ax.legend(loc="upper left", ncol=1, handlelength=2.4, borderaxespad=0.4)
     fig.tight_layout()
-    _save_svg(fig, figure_dir / "arithmetic_intensity_vs_workload.svg", plt)
+    return _save_figure(fig, "arithmetic_intensity_vs_workload", figure_dir, png_dir, plt)
 
 
-def plot_roofline(plt, figure_dir: Path) -> None:
+def plot_roofline(plt, figure_dir: Path, png_dir: Path) -> tuple[Path, Path]:
     import numpy as np
 
     peak_tflops = HARDWARE.peak_compute_flops_per_s / 1e12
@@ -730,10 +780,12 @@ def plot_roofline(plt, figure_dir: Path) -> None:
     ax.set_ylabel("Attainable throughput (TFLOP/s, nominal roof)")
     ax.set_title("Classical Roofline on the nominal A10 BF16 roof (analytical, not measured)", loc="left", fontsize=9.8)
     fig.tight_layout()
-    _save_svg(fig, figure_dir / "roofline_diagram.svg", plt)
+    return _save_figure(fig, "roofline_diagram", figure_dir, png_dir, plt)
 
 
-def plot_break_even_rank(plt, figure_dir: Path) -> None:
+def plot_break_even_rank(
+    plt, figure_dir: Path, png_dir: Path
+) -> tuple[Path, Path]:
     import numpy as np
 
     from efficient_deep_learning.projections import (
@@ -747,19 +799,27 @@ def plot_break_even_rank(plt, figure_dir: Path) -> None:
         IN_FEATURES + OUT_FEATURES + 2.0 * workloads
     )
 
-    fig, ax = plt.subplots(figsize=(7.4, 4.7))
+    fig, ax = plt.subplots(figsize=(7.4, 5.0))
     ax.set_xscale("log")
-    ax.set_xlim(0.9, 3100.0)
+    ax.set_xlim(0.9, 2300.0)
     ax.set_ylim(420.0, 1760.0)
     ax.fill_between(workloads, traffic, arithmetic, color="#fbe3cf", alpha=0.75, zorder=0)
     ax.plot(workloads, traffic, color=FIRST_COLOR, linewidth=2.0, label="logical-traffic threshold $KN/(K+N+2M)$", zorder=3)
     ax.axhline(arithmetic, color=DENSE_COLOR, linewidth=1.8, label=f"weight / FLOP threshold $KN/(K+N)$ = {arithmetic:.1f}", zorder=3)
 
-    rank_handle = None
     for rank in RANKS:
-        (line,) = ax.plot([0.9, 2048.0], [rank, rank], color="#7a7a7a", linestyle=":", linewidth=1.0, zorder=2)
-        rank_handle = rank_handle or line
-        ax.text(2140.0, rank, f"r = {rank}", fontsize=8, color="#444444", va="center", ha="left", clip_on=False)
+        ax.axhline(rank, color="#7a7a7a", linestyle=":", linewidth=1.0, zorder=2)
+        ax.text(
+            1.015,
+            rank,
+            f"r = {rank}",
+            transform=ax.get_yaxis_transform(),
+            fontsize=8,
+            color="#444444",
+            va="center",
+            ha="left",
+            clip_on=False,
+        )
 
     for workload in WORKLOAD_ROWS:
         rank_value = logical_traffic_break_even_rank(workload, IN_FEATURES, OUT_FEATURES)
@@ -798,18 +858,47 @@ def plot_break_even_rank(plt, figure_dir: Path) -> None:
         Line2D([0], [0], color="#7a7a7a", linestyle=":", linewidth=1.0, label="proposed experimental ranks"),
         Patch(facecolor="#fbe3cf", edgecolor="none", label="FLOPs and weights fall, logical traffic rises"),
     ]
-    ax.legend(handles=handles, loc="lower left", borderaxespad=0.5, fontsize=7.8)
+    ax.legend(
+        handles=handles,
+        loc="upper left",
+        bbox_to_anchor=(0.0, -0.165),
+        ncol=2,
+        frameon=False,
+        fontsize=7.8,
+        borderaxespad=0.0,
+        columnspacing=1.3,
+        handlelength=2.2,
+    )
     ax.set_xticks(WORKLOAD_ROWS)
     ax.set_xticklabels([str(m) for m in WORKLOAD_ROWS])
     ax.xaxis.set_minor_locator(NullLocator())
     ax.set_xlabel("Workload rows $M$ (log scale)")
     ax.set_ylabel("Continuous break-even rank $r^*$")
     ax.set_title("Break-even ranks versus workload (K = 2048, N = 8192)", loc="left")
-    fig.tight_layout(rect=(0.0, 0.0, 0.95, 1.0))
-    _save_svg(fig, figure_dir / "break_even_rank_vs_workload.svg", plt)
+    fig.tight_layout(rect=(0.0, 0.0, 0.89, 1.0))
+    return _save_figure(fig, "break_even_rank_vs_workload", figure_dir, png_dir, plt)
 
 
-def plot_predicted_speedup(plt, figure_dir: Path) -> None:
+def _zero_overhead_speedup_at_continuous_rows(rows: float, rank: int) -> float:
+    """Zero-overhead nominal Roofline speedup at a continuous (non-integer) M."""
+    k = IN_FEATURES
+    n = OUT_FEATURES
+    b = BYTES_PER_ELEMENT
+    dense_time = roofline_time(
+        2.0 * rows * k * n, b * (rows * k + k * n + rows * n), HARDWARE
+    )
+    first_time = roofline_time(
+        2.0 * rows * k * rank, b * (rows * k + k * rank + rows * rank), HARDWARE
+    )
+    second_time = roofline_time(
+        2.0 * rows * rank * n, b * (rows * rank + rank * n + rows * n), HARDWARE
+    )
+    return dense_time / (first_time + second_time)
+
+
+def plot_predicted_speedup(
+    plt, figure_dir: Path, png_dir: Path
+) -> tuple[Path, Path]:
     import numpy as np
 
     workloads = np.array(CURVE_WORKLOADS)
@@ -828,6 +917,33 @@ def plot_predicted_speedup(plt, figure_dir: Path) -> None:
             roofline_speedups.append(predictions.roofline_zero_overhead)
         ax_a.plot(workloads, flop_speedups, color=color, linestyle="--", linewidth=1.4)
         ax_a.plot(workloads, roofline_speedups, color=color, linestyle="-", linewidth=1.9, label=f"r = {rank}")
+    dense_crossing = compute_memory_workload_crossover(
+        IN_FEATURES, OUT_FEATURES, HARDWARE
+    )
+    assert dense_crossing is not None
+    r512_min_speedup = _zero_overhead_speedup_at_continuous_rows(dense_crossing, 512)
+    ax_a.axvline(dense_crossing, color="#555555", linestyle=":", linewidth=1.0, zorder=1)
+    ax_a.plot(
+        [dense_crossing],
+        [r512_min_speedup],
+        marker="o",
+        markersize=4.2,
+        color=RANK_COLORS[512],
+        markeredgecolor="white",
+        markeredgewidth=0.6,
+        linestyle="none",
+        zorder=7,
+    )
+    ax_a.text(
+        dense_crossing * 0.93,
+        3.67,
+        f"dense ridge crossing: M ≈ {dense_crossing:.1f} rows\n"
+        f"r = 512 minimum ≈ {r512_min_speedup:.3f} (nominal)",
+        ha="right",
+        va="top",
+        fontsize=7.2,
+        color="#333333",
+    )
     ax_a.axhline(1.0, color=UNITY_COLOR, linestyle=":", linewidth=1.1)
     ax_a.text(1900.0, 1.012, "unity (no gain)", fontsize=7.8, color=UNITY_COLOR, ha="right", va="bottom")
     _style_workload_axis(ax_a, plt)
@@ -849,7 +965,16 @@ def plot_predicted_speedup(plt, figure_dir: Path) -> None:
         Line2D([0], [0], color=RANK_COLORS[1536], linewidth=1.9, label="r = 1536, Roofline"),
         Line2D([0], [0], color="#666666", linewidth=1.4, linestyle="--", label="FLOP-only (dashed, rank color)"),
     ]
-    ax_a.legend(handles=handles, loc="center right", fontsize=7.5, borderaxespad=0.4)
+    ax_a.legend(
+        handles=handles,
+        loc="center right",
+        fontsize=7.5,
+        borderaxespad=0.4,
+        frameon=True,
+        facecolor="white",
+        edgecolor="none",
+        framealpha=0.95,
+    )
 
     # Panel (b): illustrative per-product fixed overhead.
     overhead_us = np.linspace(0.0, 10.0, 101)
@@ -892,18 +1017,22 @@ def plot_predicted_speedup(plt, figure_dir: Path) -> None:
     ax_b.legend(loc="upper right", fontsize=7.8, borderaxespad=0.4)
 
     fig.tight_layout(w_pad=2.2)
-    _save_svg(fig, figure_dir / "predicted_speedup.svg", plt)
+    return _save_figure(fig, "predicted_speedup", figure_dir, png_dir, plt)
 
 
-def generate_figures(output_dir: Path) -> list[Path]:
-    """Generate the four analytical figures as compact SVG files."""
+def generate_figures(
+    output_dir: Path, png_dir: Path = DEFAULT_PNG_DIR
+) -> list[tuple[Path, Path]]:
+    """Generate the four analytical figures as SVG and matching 250 DPI PNGs."""
     plt = _setup_matplotlib()
-    figure_dir = output_dir / "figures"
-    plot_arithmetic_intensity(plt, figure_dir)
-    plot_roofline(plt, figure_dir)
-    plot_break_even_rank(plt, figure_dir)
-    plot_predicted_speedup(plt, figure_dir)
-    return sorted(figure_dir.glob("*.svg"))
+    figure_dir = Path(output_dir) / "figures"
+    png_dir = Path(png_dir)
+    return [
+        plot_arithmetic_intensity(plt, figure_dir, png_dir),
+        plot_roofline(plt, figure_dir, png_dir),
+        plot_break_even_rank(plt, figure_dir, png_dir),
+        plot_predicted_speedup(plt, figure_dir, png_dir),
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -911,23 +1040,31 @@ def generate_figures(output_dir: Path) -> list[Path]:
 # ---------------------------------------------------------------------------
 
 
-def run_experiment(output_dir: Path = DEFAULT_OUTPUT_DIR) -> dict[str, Path]:
-    """Write all curated CSV and SVG outputs under ``output_dir``."""
+def run_experiment(
+    output_dir: Path = DEFAULT_OUTPUT_DIR,
+    png_dir: Path = DEFAULT_PNG_DIR,
+) -> dict[str, Path]:
+    """Write curated CSV/SVG outputs under ``output_dir`` and PNG copies under ``png_dir``."""
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     primary_path = output_dir / "primary_predictions.csv"
     product_path = output_dir / "product_breakdown.csv"
     overhead_path = output_dir / "overhead_sensitivity.csv"
+    diagnostic_path = output_dir / "diagnostic_predictions.csv"
     _write_csv(primary_path, build_primary_rows(), PRIMARY_FIELDS)
     _write_csv(product_path, build_product_rows(), PRODUCT_BREAKDOWN_FIELDS)
     _write_csv(overhead_path, build_overhead_rows(), OVERHEAD_FIELDS)
-    figures = generate_figures(output_dir)
-    return {
+    _write_csv(diagnostic_path, build_diagnostic_rows(), PRIMARY_FIELDS)
+    outputs: dict[str, Path] = {
         "primary_predictions": primary_path,
         "product_breakdown": product_path,
         "overhead_sensitivity": overhead_path,
-        **{path.stem: path for path in figures},
+        "diagnostic_predictions": diagnostic_path,
     }
+    for svg_path, png_path in generate_figures(output_dir, png_dir):
+        outputs[svg_path.stem] = svg_path
+        outputs[f"{svg_path.stem}_png"] = png_path
+    return outputs
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -938,9 +1075,15 @@ def main(argv: list[str] | None = None) -> None:
         default=DEFAULT_OUTPUT_DIR,
         help="Directory for CSV and SVG outputs (default: results/analytical).",
     )
+    parser.add_argument(
+        "--png-dir",
+        type=Path,
+        default=DEFAULT_PNG_DIR,
+        help="Directory for 250 DPI PNG copies of figures (default: artifacts/figures).",
+    )
     args = parser.parse_args(argv)
-    outputs = run_experiment(args.output_dir)
-    print(f"Wrote {len(outputs)} analytical outputs under {args.output_dir}:")
+    outputs = run_experiment(args.output_dir, args.png_dir)
+    print(f"Wrote {len(outputs)} analytical outputs:")
     for name, path in outputs.items():
         print(f"  {name}: {path}")
 
