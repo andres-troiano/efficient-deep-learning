@@ -74,6 +74,7 @@ class PythiaProjectionConfig:
     tokenizer_revision: str | None = None
     dataset_revision: str | None = None
     block_index: int = DEFAULT_BLOCK_INDEX
+    layer_indices: tuple[int, ...] | None = None
     expected_in_features: int = DEFAULT_IN_FEATURES
     expected_out_features: int = DEFAULT_OUT_FEATURES
     train_split: str = TRAIN_SPLIT
@@ -101,6 +102,17 @@ class PythiaProjectionConfig:
                 raise ValueError("block_index must be nonnegative")
             if name != "block_index" and value <= 0:
                 raise ValueError(f"{name} must be positive")
+        if self.layer_indices is not None:
+            normalized_layers: list[int] = []
+            for index in self.layer_indices:
+                if isinstance(index, bool) or not isinstance(index, int) or index < 0:
+                    raise ValueError(f"layer index must be a nonnegative integer, got {index!r}")
+                if index in normalized_layers:
+                    raise ValueError(f"duplicate layer index {index}")
+                normalized_layers.append(index)
+            if not normalized_layers:
+                raise ValueError("layer_indices must be non-empty when supplied")
+            object.__setattr__(self, "layer_indices", tuple(normalized_layers))
         if isinstance(self.seed, bool) or not isinstance(self.seed, int):
             raise ValueError("seed must be an integer")
         if self.train_split == self.validation_split:
@@ -146,6 +158,7 @@ class PythiaProjectionConfig:
         payload = asdict(self)
         payload["ranks"] = list(self.ranks)
         payload["bf16_ranks"] = list(self.bf16_ranks)
+        payload["layer_indices"] = list(self.layer_indices) if self.layer_indices is not None else None
         payload["module_name_suffix"] = self.module_name_suffix
         return payload
 
@@ -156,11 +169,20 @@ class PythiaProjectionConfig:
 
 
 @dataclass(frozen=True)
+class ArticleDocument:
+    article_id: str
+    article_index: int
+    title: str
+    text: str
+
+
+@dataclass(frozen=True)
 class TokenWindow:
     document_index: int
     start: int
     end: int
     token_ids: tuple[int, ...]
+    article_id: str = ""
 
     @property
     def length(self) -> int:
@@ -177,16 +199,20 @@ class WindowPolicy:
     def as_dict(self) -> dict[str, Any]:
         return {
             "document_boundary_policy": (
-                "raw Wikitext lines are grouped into documents; blank/whitespace-only lines "
-                "and wiki heading lines (stripped line starting and ending with '=') end the "
-                "current document; document text is joined with newlines; tokenization uses "
-                "add_special_tokens=False"
+                "raw Wikitext lines are grouped by top-level article titles only; whitespace and "
+                "compact heading forms are recognized by counting leading/trailing '=' tokens "
+                "(level 1 = top-level article title, level 2/3+ = section/subsection headings); "
+                "blank lines are preserved as paragraph breaks inside the article and internal "
+                "headings remain in the article text; each article gets a stable identifier "
+                "derived from its normalized title (with a duplicate-title occurrence suffix); "
+                "tokenization uses add_special_tokens=False"
             ),
             "window_policy": (
-                "each tokenized document is split into non-overlapping contiguous windows of "
-                "at most window_tokens tokens; no window crosses a document boundary; windows "
+                "each tokenized article is split into non-overlapping contiguous windows of "
+                "at most window_tokens tokens; no window crosses an article boundary; windows "
                 "are selected without replacement; if the final selected window exceeds the "
-                "remaining row target, only its prefix is kept; positions are never double-counted"
+                "remaining row target, only its prefix is kept; positions are never double-counted. "
+                "This window rule is for the projection pilot only and is not the default for later NLL scoring."
             ),
             "mask_policy": (
                 "selected windows are padded on the right to window_tokens with pad_token_id; "
@@ -207,52 +233,127 @@ class WindowPolicy:
         }
 
 
-def _is_wiki_heading(line: str) -> bool:
+def _parse_wiki_heading(line: str) -> tuple[int, str] | None:
+    """Parse a wiki heading line into (level, title) or return None.
+
+    Handles spaced forms ("= Article =", "= = Section = =", "= = = Sub = = =")
+    and compact forms ("=Article=", "==Section==", "===Sub===") by counting
+    leading/trailing '=' tokens while ignoring surrounding spaces.
+    """
     stripped = line.strip()
-    return len(stripped) >= 2 and stripped.startswith("=") and stripped.endswith("=")
+    if len(stripped) < 2 or not stripped.startswith("=") or not stripped.endswith("="):
+        return None
+    leading = 0
+    index = 0
+    while index < len(stripped) and stripped[index] in "= \t":
+        if stripped[index] == "=":
+            leading += 1
+        index += 1
+    trailing = 0
+    end = len(stripped) - 1
+    while end >= index and stripped[end] in "= \t":
+        if stripped[end] == "=":
+            trailing += 1
+        end -= 1
+    if leading == 0 or trailing == 0 or leading != trailing or index > end:
+        return None
+    title = stripped[index : end + 1].strip()
+    if not title:
+        return None
+    return leading, title
 
 
-def iter_wikitext_documents(rows: Iterable[Mapping[str, Any]]) -> Iterator[tuple[int, str]]:
-    """Yield (document_index, text) with explicit blank-line/heading boundaries."""
+def _stable_article_id(title: str, occurrence: int) -> str:
+    normalized = " ".join(title.strip().casefold().split())
+    if not normalized:
+        base = "wikitext2:preamble"
+    else:
+        digest = hashlib.sha1(normalized.encode("utf-8")).hexdigest()[:16]
+        base = f"wikitext2:{digest}"
+    return base if occurrence <= 1 else f"{base}:{occurrence}"
+
+
+def iter_wikitext_articles(rows: Iterable[Mapping[str, Any]]) -> Iterator[ArticleDocument]:
+    """Yield articles split only at top-level article titles (heading level 1).
+
+    Section/subsection headings (level >=2) and blank-line paragraph breaks
+    remain inside the current article. Title-less preamble text, if present,
+    becomes a preamble article with a stable identifier.
+    """
     buffer: list[str] = []
-    doc_index = 0
+    current_title = ""
+    current_article_id = _stable_article_id("", 1)
+    article_index = 0
+    title_occurrences: dict[str, int] = {}
 
-    def flush() -> Iterator[tuple[int, str]]:
-        nonlocal buffer, doc_index
-        if buffer:
-            text = "\n".join(buffer)
-            idx = doc_index
-            doc_index += 1
-            buffer = []
-            yield idx, text
+    def flush() -> Iterator[ArticleDocument]:
+        nonlocal buffer, article_index
+        if not buffer:
+            return
+        text = "\n".join(buffer).strip("\n")
+        buffer = []
+        if not text.strip():
+            return
+        document = ArticleDocument(
+            article_id=current_article_id,
+            article_index=article_index,
+            title=current_title,
+            text=text,
+        )
+        article_index += 1
+        yield document
 
     for row in rows:
         text = row.get("text", "")
         if not isinstance(text, str):
             raise ValueError("dataset rows must provide a text string")
         if not text.strip():
-            yield from flush()
+            if buffer and buffer[-1] != "":
+                buffer.append("")
             continue
         for line in text.splitlines():
+            parsed = _parse_wiki_heading(line)
+            if parsed is not None and parsed[0] == 1:
+                yield from flush()
+                current_title = parsed[1]
+                normalized = " ".join(current_title.strip().casefold().split())
+                occurrence = title_occurrences.get(normalized, 0) + 1
+                title_occurrences[normalized] = occurrence
+                current_article_id = _stable_article_id(current_title, occurrence)
+                buffer = [line.strip()]
+                continue
             if not line.strip():
-                yield from flush()
-                continue
-            if _is_wiki_heading(line):
-                yield from flush()
-                buffer.append(line)
-                continue
-            buffer.append(line)
+                if buffer and buffer[-1] != "":
+                    buffer.append("")
+            else:
+                buffer.append(line.strip())
     yield from flush()
 
 
+def iter_wikitext_documents(rows: Iterable[Mapping[str, Any]]) -> Iterator[tuple[int, str]]:
+    """Backward-compatible (article_index, text) view of :func:`iter_wikitext_articles`."""
+    for article in iter_wikitext_articles(rows):
+        yield article.article_index, article.text
+
+
 def build_non_overlapping_window_pool(
-    tokenized_documents: Iterable[Sequence[int]], window_tokens: int
+    tokenized_documents: Iterable[Sequence[int]],
+    window_tokens: int,
+    *,
+    article_ids: Sequence[str] | None = None,
 ) -> list[TokenWindow]:
-    """Split each document into non-overlapping contiguous windows <= window_tokens."""
+    """Split each tokenized article into non-overlapping windows <= window_tokens."""
     if isinstance(window_tokens, bool) or not isinstance(window_tokens, int) or window_tokens <= 0:
         raise ValueError("window_tokens must be a positive integer")
+    documents = list(tokenized_documents)
+    if article_ids is None:
+        ids = [f"article-{index:04d}" for index in range(len(documents))]
+    else:
+        ids = [str(value) for value in article_ids]
+        if len(ids) != len(documents):
+            raise ValueError("article_ids length must match tokenized_documents")
     windows: list[TokenWindow] = []
-    for doc_index, tokens in enumerate(tokenized_documents):
+    for doc_index, tokens in enumerate(documents):
         if len(tokens) == 0:
             continue
         for start in range(0, len(tokens), window_tokens):
@@ -264,6 +365,7 @@ def build_non_overlapping_window_pool(
                         start=start,
                         end=start + len(chunk),
                         token_ids=chunk,
+                        article_id=ids[doc_index],
                     )
                 )
     return windows
@@ -302,6 +404,7 @@ def sample_windows(
                 start=window.start,
                 end=window.start + take,
                 token_ids=window.token_ids[:take],
+                article_id=window.article_id,
             )
         )
         remaining -= take
@@ -331,10 +434,19 @@ def validate_window_selection(
                 )
     if target_rows is not None and total != target_rows:
         raise ValueError(f"selected rows {total} != target {target_rows}")
+    article_ids = sorted(
+        {window.article_id or f"doc-{window.document_index:04d}" for window in windows}
+    )
+    lengths = [window.length for window in windows]
     return {
         "windows": len(windows),
         "eligible_rows": total,
+        "articles_touched": len(article_ids),
         "documents_touched": len(seen_documents),
+        "window_length_min": min(lengths) if lengths else 0,
+        "window_length_max": max(lengths) if lengths else 0,
+        "window_length_mean": (sum(lengths) / len(lengths)) if lengths else 0.0,
+        "sampled_article_ids": article_ids,
     }
 
 
@@ -381,10 +493,18 @@ def resolve_revisions(config: PythiaProjectionConfig, *, api: Any = None) -> dic
             ) from exc
         api = HfApi()
     model_requested = config.model_revision or "main"
-    tokenizer_requested = config.tokenizer_revision or "main"
     dataset_requested = config.dataset_revision or "main"
     model_sha = _resolve_repo_sha(api, config.model_id, model_requested, kind="model")
-    tokenizer_sha = _resolve_repo_sha(api, config.tokenizer_id, tokenizer_requested, kind="model")
+    if config.tokenizer_id == config.model_id:
+        if config.tokenizer_revision is not None and config.tokenizer_revision != model_requested:
+            raise PythiaProjectionError(
+                "tokenizer_revision must match model_revision when tokenizer and checkpoint share the same Pythia repository"
+            )
+        tokenizer_requested = model_requested
+        tokenizer_sha = model_sha
+    else:
+        tokenizer_requested = config.tokenizer_revision or "main"
+        tokenizer_sha = _resolve_repo_sha(api, config.tokenizer_id, tokenizer_requested, kind="model")
     dataset_sha = _resolve_repo_sha(api, config.dataset_id, dataset_requested, kind="dataset")
     return {
         "model": {
@@ -418,29 +538,143 @@ def load_tokenizer_reference(config: PythiaProjectionConfig, revisions: Mapping[
     return tokenizer
 
 
+def _select_split_parquet_files(
+    repo_files: Sequence[str], config_name: str, split_name: str
+) -> list[str]:
+    """Select only split-specific Parquet files for one requested split."""
+    prefix = f"{config_name}/{split_name}"
+    selected: list[str] = []
+    for path in sorted(repo_files):
+        if not path.startswith(prefix) or not path.endswith(".parquet"):
+            continue
+        remainder = path[len(prefix) :]
+        if remainder == ".parquet" or (remainder and remainder[0] in "-_"):
+            selected.append(path)
+    if not selected:
+        raise PythiaProjectionError(
+            f"no parquet shards found for split {split_name!r} under {config_name}/"
+        )
+    return selected
+
+
 def load_dataset_splits(
     config: PythiaProjectionConfig,
     revisions: Mapping[str, Any],
     *,
     dataset_loader: Callable[..., Iterable[Mapping[str, Any]]] | None = None,
-) -> dict[str, Iterable[Mapping[str, Any]]]:
-    """Load only the configured train and validation splits."""
-    if dataset_loader is None:
-        try:
-            from datasets import load_dataset
-        except ImportError as exc:  # pragma: no cover - remote extra
-            raise PythiaProjectionError("datasets is required for the Pythia pilot") from exc
-        dataset_loader = load_dataset
+    hub_api: Any = None,
+    download_fn: Callable[..., Any] | None = None,
+    parquet_loader: Callable[[Mapping[str, Sequence[str]]], Any] | None = None,
+) -> tuple[dict[str, Iterable[Mapping[str, Any]]], dict[str, Any]]:
+    """Load only configured train/validation splits; never download test."""
     dataset_info = revisions["dataset"]
-    splits: dict[str, Iterable[Mapping[str, Any]]] = {}
-    for split_name in (config.train_split, config.validation_split):
-        splits[split_name] = dataset_loader(
-            dataset_info["repo_id"],
-            dataset_info["config_name"],
-            split=split_name,
-            revision=dataset_info["resolved_revision"],
+    requested = (config.train_split, config.validation_split)
+    if dataset_loader is not None:
+        splits = {
+            split_name: dataset_loader(
+                dataset_info["repo_id"],
+                dataset_info["config_name"],
+                split=split_name,
+                revision=dataset_info["resolved_revision"],
+            )
+            for split_name in requested
+        }
+        return splits, {
+            "mode": "injected_dataset_loader",
+            "dataset_repo_id": dataset_info["repo_id"],
+            "config_name": dataset_info["config_name"],
+            "revision": dataset_info["resolved_revision"],
+            "splits_loaded": list(requested),
+            "test_split_loaded": False,
+            "selected_relative_files": {},
+        }
+    huggingface_hub = None
+    datasets_module = None
+    if hub_api is None or download_fn is None:
+        try:
+            import huggingface_hub as _hf
+        except ImportError as exc:  # pragma: no cover - remote extra
+            raise PythiaProjectionError(
+                "huggingface_hub is required for explicit split parquet selection"
+            ) from exc
+        huggingface_hub = _hf
+    if parquet_loader is None:
+        try:
+            import datasets as _datasets
+        except ImportError as exc:  # pragma: no cover - remote extra
+            raise PythiaProjectionError("datasets is required to load parquet splits") from exc
+        datasets_module = _datasets
+    api = hub_api if hub_api is not None else huggingface_hub.HfApi()
+    download = download_fn if download_fn is not None else huggingface_hub.hf_hub_download
+    try:
+        repo_files = list(
+            api.list_repo_files(
+                dataset_info["repo_id"],
+                repo_type="dataset",
+                revision=dataset_info["resolved_revision"],
+            )
         )
-    return splits
+    except Exception as exc:
+        raise PythiaProjectionError(
+            f"failed to list dataset files for explicit split selection: {exc}"
+        ) from exc
+    selected_files = {
+        split_name: _select_split_parquet_files(
+            repo_files, config.dataset_config_name, split_name
+        )
+        for split_name in requested
+    }
+    # Ensure no unrequested/test file is intentionally selected.
+    for split_name, files in selected_files.items():
+        if split_name not in requested:
+            raise PythiaProjectionError("unrequested split selected")
+    downloaded_paths: dict[str, list[str]] = {}
+    try:
+        for split_name in requested:
+            downloaded_paths[split_name] = [
+                str(
+                    download(
+                        repo_id=dataset_info["repo_id"],
+                        filename=filename,
+                        repo_type="dataset",
+                        revision=dataset_info["resolved_revision"],
+                    )
+                )
+                for filename in selected_files[split_name]
+            ]
+    except Exception as exc:
+        raise PythiaProjectionError(
+            f"failed to download split-specific parquet files: {exc}"
+        ) from exc
+    data_files = {
+        split_name: downloaded_paths[split_name] for split_name in requested
+    }
+    if parquet_loader is None:
+        def _default_loader(files: Mapping[str, Sequence[str]]):
+            return datasets_module.load_dataset("parquet", data_files=dict(files))
+
+        loader = _default_loader
+    else:
+        loader = parquet_loader
+    loaded = loader(data_files)
+    splits = {split_name: loaded[split_name] for split_name in requested}
+    ignored_test_files = [
+        path
+        for path in repo_files
+        if path.startswith(f"{config.dataset_config_name}/test")
+        and path.endswith(".parquet")
+    ]
+    return splits, {
+        "mode": "explicit_split_parquet",
+        "dataset_repo_id": dataset_info["repo_id"],
+        "config_name": dataset_info["config_name"],
+        "revision": dataset_info["resolved_revision"],
+        "splits_loaded": list(requested),
+        "test_split_loaded": False,
+        "selected_relative_files": selected_files,
+        "repo_parquet_files_ignored_count": len(ignored_test_files),
+        "note": "only split-specific Parquet shards for configured train/validation splits are downloaded; test files are never downloaded, read or scored",
+    }
 
 
 def tokenize_and_window_split(
@@ -449,26 +683,32 @@ def tokenize_and_window_split(
     *,
     window_tokens: int,
 ) -> tuple[list[TokenWindow], dict[str, Any]]:
-    """Tokenize documents and build non-overlapping windows without retaining text."""
-    document_texts = iter_wikitext_documents(rows)
+    """Tokenize top-level articles and build non-overlapping article windows."""
+    articles = list(iter_wikitext_articles(rows))
     tokenized_docs: list[list[int]] = []
-    text_documents = 0
-    empty_documents = 0
-    for _document_index, text in document_texts:
-        text_documents += 1
-        encoded = tokenizer.encode(text, add_special_tokens=False)
+    article_ids: list[str] = []
+    empty_articles = 0
+    for article in articles:
+        encoded = tokenizer.encode(article.text, add_special_tokens=False)
         if not encoded:
-            empty_documents += 1
+            empty_articles += 1
             continue
         tokenized_docs.append([int(token) for token in encoded])
-    windows = build_non_overlapping_window_pool(tokenized_docs, window_tokens)
+        article_ids.append(article.article_id)
+    windows = build_non_overlapping_window_pool(
+        tokenized_docs, window_tokens, article_ids=article_ids
+    )
+    lengths = [window.length for window in windows]
     counts = {
-        "text_documents": text_documents,
-        "tokenized_documents": len(tokenized_docs),
-        "empty_tokenized_documents": empty_documents,
+        "articles": len(articles),
+        "tokenized_articles": len(tokenized_docs),
+        "empty_tokenized_articles": empty_articles,
         "token_count": sum(len(tokens) for tokens in tokenized_docs),
         "window_count": len(windows),
         "window_rows_available": sum(window.length for window in windows),
+        "window_length_min": min(lengths) if lengths else 0,
+        "window_length_max": max(lengths) if lengths else 0,
+        "window_length_mean": (sum(lengths) / len(lengths)) if lengths else 0.0,
     }
     return windows, counts
 
@@ -484,10 +724,17 @@ def prepare_sampled_windows(
     """Load train/validation splits, build non-overlapping windows and sample exact counts."""
     if preloaded_splits is not None:
         splits = preloaded_splits
+        dataset_loading = {
+            "mode": "preloaded_splits",
+            "splits_loaded": [config.train_split, config.validation_split],
+            "test_split_loaded": False,
+        }
     else:
         if revisions is None:
             raise ValueError("revisions are required when preloaded_splits is not supplied")
-        splits = load_dataset_splits(config, revisions, dataset_loader=dataset_loader)
+        splits, dataset_loading = load_dataset_splits(
+            config, revisions, dataset_loader=dataset_loader
+        )
     train_pool, train_counts = tokenize_and_window_split(
         splits[config.train_split], tokenizer, window_tokens=config.window_tokens
     )
@@ -525,6 +772,7 @@ def prepare_sampled_windows(
         else "eos_token_id",
         "splits_loaded": [config.train_split, config.validation_split],
         "test_split_loaded": False,
+        "dataset_loading": dataset_loading,
         "window_policy": WindowPolicy(
             window_tokens=config.window_tokens,
             seed=config.seed,
@@ -817,11 +1065,15 @@ def verify_dense_module_equivalence(
     bias = target_module.bias if expected_uses_bias else None
     if expected_uses_bias and target_module.bias is None:
         raise PythiaProjectionError("expected original bias on dense module")
+    if module_forward_pre_hook_count(target_module) != 0:
+        raise PythiaProjectionError("module equivalence check must run outside capture hook")
     with torch.inference_mode():
         module_output = target_module(captured_input_slice)
         manual_output = torch.nn.functional.linear(
             captured_input_slice, target_module.weight, bias
         )
+    if module_forward_pre_hook_count(target_module) != 0:
+        raise PythiaProjectionError("module equivalence check left a forward pre-hook registered")
     if module_output.shape != manual_output.shape:
         raise PythiaProjectionError("module/manual dense output shape mismatch")
     if not bool(torch.isfinite(module_output).all().item()) or not bool(
@@ -845,6 +1097,11 @@ def verify_dense_module_equivalence(
         "dtype": dtype_name,
         "bias_present": bool(target_module.bias is not None),
         "bias_applied": bool(bias is not None),
+        "actual_dense_module_called_outside_hook": True,
+        "functional_reference": "torch.nn.functional.linear with original weight and bias",
+        "module_eval_mode": not bool(target_module.training),
+        "inference_mode": True,
+        "hook_count_during_check": 0,
         "max_abs_error": max_abs,
         "relative_frobenius_error": relative_frobenius,
         "tolerance": tolerance,
@@ -991,6 +1248,28 @@ def measure_cpu_economy_svd(
     return payload
 
 
+def _guarded_cpu_svd_comparison(
+    weight_cpu: Any,
+    *,
+    threads: int,
+    timeout_seconds: float,
+) -> dict[str, Any]:
+    """Run CPU comparison without allowing timeout/child errors to block GPU results."""
+    try:
+        return measure_cpu_economy_svd(
+            weight_cpu, threads=threads, timeout_seconds=timeout_seconds
+        )
+    except Exception as exc:
+        return {
+            "status": "failed",
+            "error": repr(exc),
+            "threads": int(threads),
+            "timeout_seconds": float(timeout_seconds),
+            "input_shape": list(weight_cpu.shape) if hasattr(weight_cpu, "shape") else None,
+            "note": "CPU comparison failure is recorded; GPU path continues",
+        }
+
+
 def compare_economy_svd_backends(
     weight_fp32: Any,
     *,
@@ -1037,7 +1316,7 @@ def compare_economy_svd_backends(
             "elapsed_seconds": transfer_seconds,
             "excluded_from_backend_timings": True,
         }
-        metadata["cpu_backend"] = measure_cpu_economy_svd(
+        metadata["cpu_backend"] = _guarded_cpu_svd_comparison(
             weight_cpu,
             threads=cpu_threads,
             timeout_seconds=cpu_time_bound_seconds,
@@ -1077,16 +1356,26 @@ def compare_economy_svd_backends(
             "reused_for_experiment": True,
         }
         return metadata, state
-    # CPU-only offline path: still measure the bounded CPU comparison; no GPU SVD.
+    # CPU-only offline path: time one in-process CPU SVD and reuse its state;
+    # no GPU backend exists. Child-process timeout/error handling is exercised
+    # on the CUDA path above and by the dedicated CPU helper tests.
     weight_cpu = weight_fp32.detach().to(device="cpu", dtype=torch.float32).contiguous()
-    metadata["cpu_backend"] = measure_cpu_economy_svd(
-        weight_cpu,
-        threads=cpu_threads,
-        timeout_seconds=cpu_time_bound_seconds,
-    )
+    cpu_started = time.perf_counter()
+    state = TruncatedSVD(weight_cpu)
+    cpu_elapsed = time.perf_counter() - cpu_started
+    metadata["cpu_backend"] = {
+        "status": "completed",
+        "mode": "in_process_cpu_only_fixture",
+        "elapsed_seconds": cpu_elapsed,
+        "threads": int(cpu_threads),
+        "input_shape": list(weight_cpu.shape),
+        "input_dtype": str(weight_cpu.dtype),
+        "reused_for_experiment": True,
+        "note": "CPU-only offline path; child-process timeout handling applies when CUDA comparison runs",
+    }
     metadata["gpu_backend"] = {"status": "not_run", "reason": "device is CPU"}
     metadata["gpu_unavailable"] = True
-    return metadata, None
+    return metadata, state
 
 
 # ---------------------------------------------------------------------------
@@ -1334,7 +1623,6 @@ def analyze_projection_numerics(
             )
 
     weight_fp32 = weight_bf16.to(device=device, dtype=torch.float32).contiguous()
-    bias_rec = bias_bf16.to(device=device)
     validation_bf16 = validation_inputs_bf16.to(device=device, dtype=torch.bfloat16).contiguous()
     if int(validation_bf16.shape[0]) != config.validation_rows:
         raise PythiaProjectionError(
@@ -1361,6 +1649,9 @@ def analyze_projection_numerics(
     conditioning = _validate_moment_conditioning(
         moment_fp32, trace_over_k=trace_over_k, regularization=lambda_reg
     )
+    # Use the exactly symmetrized moment for factorization; the recorded
+    # symmetry error above documents the original FP32 asymmetry.
+    moment_symmetric = (0.5 * (moment_fp32 + moment_fp32.T)).contiguous()
 
     if truncated_state is None:
         truncated_state = TruncatedSVD(weight_fp32)
@@ -1371,7 +1662,7 @@ def analyze_projection_numerics(
             raise PythiaProjectionError("reused TruncatedSVD device mismatch")
     try:
         activation_state = ActivationAwareSVD(
-            weight_fp32, moment_fp32, regularization=lambda_reg
+            weight_fp32, moment_symmetric, regularization=lambda_reg
         )
     except Exception as exc:
         raise PythiaProjectionError(
@@ -1814,6 +2105,8 @@ def run_projection_pipeline(
     bias_bf16 = target_module.bias.detach().contiguous()
     if module_forward_pre_hook_count(target_module) != 0:
         raise PythiaProjectionError("target module already has a forward pre-hook before capture")
+    if bool(target_module.training):
+        raise PythiaProjectionError("target dense module must be in eval/inference mode")
 
     train_batches = _build_batches(
         train_windows,
@@ -1905,6 +2198,13 @@ def run_projection_pipeline(
         },
         "module_name": module_name,
         "device": str(device),
+        "forward_mode": {
+            "target_module_eval_mode": not bool(target_module.training),
+            "inference_mode": True,
+            "cache_disabled": True,
+            "vocabulary_logits_computed": False,
+            "note": "backbone forward is called in torch.inference_mode with use_cache=False; only block-8 expansion input is captured",
+        },
         "precision": {**precision, **analysis["precision"]},
         "counts": {
             "train_rows": int(accumulator.eligible_rows),
@@ -2135,11 +2435,22 @@ def load_reference_model(
             raise PythiaProjectionError("transformers is required for the Pythia pilot") from exc
         model_loader = AutoModel.from_pretrained
     model_info = revisions["model"]
-    model = model_loader(
-        model_info["repo_id"],
-        revision=model_info["resolved_revision"],
-        torch_dtype=torch.bfloat16,
-    )
+    loading_kwarg = "torch_dtype"
+    try:
+        model = model_loader(
+            model_info["repo_id"],
+            revision=model_info["resolved_revision"],
+            torch_dtype=torch.bfloat16,
+        )
+    except TypeError as exc:
+        if "torch_dtype" not in str(exc):
+            raise
+        loading_kwarg = "dtype"
+        model = model_loader(
+            model_info["repo_id"],
+            revision=model_info["resolved_revision"],
+            dtype=torch.bfloat16,
+        )
     for forbidden_head in ("lm_head", "embed_out"):
         if hasattr(model, forbidden_head):
             raise PythiaProjectionError(
@@ -2175,17 +2486,22 @@ def load_reference_model(
         "transformers": transformers_version,
         "datasets": datasets_version,
     }
-    target_json = {key: value for key, value in target_info.items() if key != "module"}
-    target_json.update(
+    target_payload = dict(target_info)  # retain 'module' for the orchestrator
+    target_payload.update(
         {
             "model_class": type(model).__name__,
             "model_loading_dtype": "torch.bfloat16",
+            "bf16_loading_kwarg": loading_kwarg,
+            "model_eval_mode": not bool(model.training),
+            "parameters_require_grad": bool(
+                any(parameter.requires_grad for parameter in model.parameters())
+            ),
             "backbone_only_no_lm_head": True,
             "computes_vocabulary_logits": False,
             "software": software,
         }
     )
-    return model, target_json, software
+    return model, target_payload, software
 
 
 # ---------------------------------------------------------------------------
@@ -2246,7 +2562,9 @@ def _make_synthetic_tiny_model(config: PythiaProjectionConfig, *, vocab_size: in
             self.embed = torch.nn.Embedding(vocab_size, config.expected_in_features)
             self.layers = torch.nn.ModuleList([_SyntheticLayer()])
 
-        def forward(self, input_ids: Any, attention_mask: Any = None) -> Any:
+        def forward(
+            self, input_ids: Any, attention_mask: Any = None, use_cache: Any = None
+        ) -> Any:
             hidden = self.embed(input_ids)
             return self.layers[0].mlp.dense_h_to_4h(hidden)
 
@@ -2281,8 +2599,14 @@ def _make_offline_synthetic_windows(
         [val_rng.randrange(9, 17) for _ in range(val_rng.randint(3, 13))]
         for _ in range(24)
     ]
-    train_pool = build_non_overlapping_window_pool(train_docs, config.window_tokens)
-    val_pool = build_non_overlapping_window_pool(val_docs, config.window_tokens)
+    train_ids = [f"offline-train-{index:04d}" for index in range(len(train_docs))]
+    val_ids = [f"offline-validation-{index:04d}" for index in range(len(val_docs))]
+    train_pool = build_non_overlapping_window_pool(
+        train_docs, config.window_tokens, article_ids=train_ids
+    )
+    val_pool = build_non_overlapping_window_pool(
+        val_docs, config.window_tokens, article_ids=val_ids
+    )
     train_windows = sample_windows(
         train_pool, target_rows=config.train_rows, seed=config.seed, role="train"
     )
@@ -2298,15 +2622,22 @@ def _make_offline_synthetic_windows(
         "splits_loaded": ["train", "validation"],
         "test_split_loaded": False,
         "roles_disjoint": True,
+        "dataset_loading": {
+            "mode": "synthetic_offline_fixture",
+            "splits_loaded": ["train", "validation"],
+            "test_split_loaded": False,
+        },
         "train_pool_counts": {
-            "documents": len(train_docs),
-            "tokens": sum(len(t) for t in train_docs),
+            "articles": len(train_docs),
+            "tokenized_articles": len(train_docs),
+            "token_count": sum(len(t) for t in train_docs),
             "window_count": len(train_pool),
             "window_rows_available": sum(w.length for w in train_pool),
         },
         "validation_pool_counts": {
-            "documents": len(val_docs),
-            "tokens": sum(len(t) for t in val_docs),
+            "articles": len(val_docs),
+            "tokenized_articles": len(val_docs),
+            "token_count": sum(len(t) for t in val_docs),
             "window_count": len(val_pool),
             "window_rows_available": sum(w.length for w in val_pool),
         },
@@ -2320,6 +2651,12 @@ def _make_offline_synthetic_windows(
             train_rows=config.train_rows,
             validation_rows=config.validation_rows,
         ).as_dict(),
+        "model_forward_options": {
+            "use_cache": False,
+            "eval_mode": True,
+            "inference_mode": True,
+            "computes_vocabulary_logits": False,
+        },
     }
     return train_windows, validation_windows, data_metadata
 
@@ -2412,7 +2749,14 @@ def run_real_pythia_projection(
         "pad_token_source": prepared["pad_token_source"],
         "splits_loaded": prepared["splits_loaded"],
         "test_split_loaded": prepared["test_split_loaded"],
+        "dataset_loading": prepared.get("dataset_loading"),
         "window_policy": prepared["window_policy"],
+        "model_forward_options": {
+            "use_cache": False,
+            "eval_mode": True,
+            "inference_mode": True,
+            "computes_vocabulary_logits": False,
+        },
     }
     setup_timings = {
         "revision_resolution_seconds": revision_seconds,

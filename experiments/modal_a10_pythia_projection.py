@@ -38,7 +38,7 @@ PILOT_RETRIES = 0
 PILOT_EXPECTED_GPU_NAME_SUBSTRING = "A10"
 PILOT_EXPECTED_GPU_CAPABILITY = "8.6"
 PILOT_TORCH_VERSION = "2.16.0"
-PILOT_OPTIONAL_PACKAGES = ("transformers", "datasets", "safetensors")
+PILOT_OPTIONAL_PACKAGES = ("transformers", "datasets", "safetensors", "huggingface_hub")
 REMOTE_RUN_ROOT = "/tmp/efficient_deep_learning_pythia_projection_runs"
 LOCAL_RUN_ROOT = REPO_ROOT / "artifacts" / "modal_pythia_projection_runs"
 

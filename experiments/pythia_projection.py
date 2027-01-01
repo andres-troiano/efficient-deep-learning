@@ -16,6 +16,7 @@ import json
 from pathlib import Path
 from typing import Sequence
 
+from efficient_deep_learning import pythia_layers as pl
 from efficient_deep_learning import pythia_projection as pp
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -33,6 +34,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="run full hook/capture/numerical path on tiny synthetic CPU fixture",
     )
     synthetic.add_argument("--output-root", type=Path, default=DEFAULT_SYNTHETIC_ROOT)
+    layer_dry = subparsers.add_parser(
+        "layer-dry-run", help="write pure offline plan for the 16-layer Pythia layer study"
+    )
+    layer_dry.add_argument("--output-root", type=Path, default=DEFAULT_DRY_RUN_ROOT)
     args = parser.parse_args(argv)
     if args.command == "dry-run":
         run_dir, payload = pp.write_dry_run(args.output_root)
@@ -60,6 +65,30 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"Proposed remote timeout: {payload['proposed_remote_bounds']['proposed_timeout_seconds']} s; "
             f"runtime estimate {payload['proposed_remote_bounds']['estimated_runtime_seconds_range']} s; "
             f"GPU cost estimate {payload['proposed_remote_bounds']['estimated_gpu_cost_usd_range']} USD before credits"
+        )
+        return 0
+    if args.command == "layer-dry-run":
+        run_dir, payload = pl.write_layer_study_dry_run(args.output_root)
+        print("Pythia 16-layer study offline dry run complete (no torch/transformers/datasets/Modal/network).")
+        print(f"Run directory: {run_dir}")
+        print(
+            f"Layers: {payload['layer_count']} {payload['layer_indices']}; "
+            f"operator rows expected={payload['expected_counts']['operator_rows_expected']}; "
+            f"BF16 rows expected={payload['expected_counts']['bf16_rows_expected']}"
+        )
+        print(
+            f"Pinned revisions: model/tokenizer={payload['pinned_revisions']['model']} "
+            f"dataset={payload['pinned_revisions']['dataset']}"
+        )
+        print(
+            f"Workspace: moments={payload['workspace']['shared_train_moments_mib']:.1f} MiB, "
+            f"validation inputs={payload['workspace']['shared_validation_inputs_mib']:.1f} MiB, "
+            f"per-layer analysis sum={payload['workspace']['per_layer_analysis_tensor_sum_mib']:.1f} MiB"
+        )
+        bounds = payload["proposed_remote_bounds"]
+        print(
+            f"Proposed bounds: {bounds['gpu']} timeout={bounds['timeout_seconds']} s "
+            f"retries={bounds['retries']} estimated cost={bounds['estimated_direct_cost_usd_range']} USD"
         )
         return 0
     if args.command == "synthetic-offline":

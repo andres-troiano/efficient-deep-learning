@@ -145,19 +145,80 @@ def test_config_validation_and_revision_resolution() -> None:
         pp.resolve_revisions(config, api=BadApi())
 
 
+def test_wikitext_parser_top_level_articles_nested_headings_and_stable_ids() -> None:
+    rows = [
+        {"text": " = Article One = "},
+        {"text": "first line"},
+        {"text": ""},
+        {"text": "paragraph two"},
+        {"text": " = = Section One = = "},
+        {"text": "section body"},
+        {"text": "= = = Subsection A = = ="},
+        {"text": "subsection body"},
+        {"text": "==Compact Section=="},
+        {"text": "compact body"},
+        {"text": ""},
+        {"text": " final paragraph "},
+        {"text": " = "},
+        {"text": " = Article Two = "},
+        {"text": "second article body"},
+        {"text": "  = = Nested = =  "},
+        {"text": "nested body"},
+        {"text": "=== Compact Sub ==="},
+        {"text": "compact nested body"},
+    ]
+    articles = list(pp.iter_wikitext_articles(rows))
+    assert len(articles) == 2
+    first, second = articles
+    assert first.title == "Article One"
+    assert second.title == "Article Two"
+    assert first.article_id != second.article_id
+    assert first.article_id.startswith("wikitext2:")
+    # Repeated parsing yields stable identifiers; duplicate titles get occurrence suffix.
+    articles_again = list(pp.iter_wikitext_articles(rows))
+    assert [a.article_id for a in articles_again] == [a.article_id for a in articles]
+    duplicate = list(
+        pp.iter_wikitext_articles(
+            [{"text": "= Same =\nbody one"}, {"text": "= Same =\nbody two"}]
+        )
+    )
+    assert len(duplicate) == 2
+    assert duplicate[0].article_id != duplicate[1].article_id
+    assert duplicate[1].article_id.endswith(":2")
+    # Internal headings and blank-line paragraph breaks remain inside Article One.
+    assert "Article One" in first.text
+    assert "paragraph two" in first.text
+    assert "Section One" in first.text and "subsection body" in first.text
+    assert "compact body" in first.text
+    assert "\n\n" in first.text
+    assert "Article Two" not in first.text and "second article body" not in first.text
+    assert "Article One" not in second.text
+    assert "Nested" in second.text and "compact nested body" in second.text
+
+    # Parse precedence: top-level spaced/compact article titles vs nested headings.
+    assert pp._parse_wiki_heading("= Article =") == (1, "Article")
+    assert pp._parse_wiki_heading(" = = Section = = ") == (2, "Section")
+    assert pp._parse_wiki_heading("= = = Sub = = =") == (3, "Sub")
+    assert pp._parse_wiki_heading("=Article=") == (1, "Article")
+    assert pp._parse_wiki_heading("==Section==") == (2, "Section")
+    assert pp._parse_wiki_heading("===Sub===") == (3, "Sub")
+    assert pp._parse_wiki_heading("not a heading") is None
+
+
 def test_document_boundaries_window_sampling_and_masks() -> None:
     rows = [
         {"text": "= Article One =\nfirst line\nsecond line"},
         {"text": ""},
         {"text": "paragraph two\ncontinues"},
         {"text": "   "},
+        {"text": "= = Section = =\nsection body"},
         {"text": "= Article Two =\nmore text"},
     ]
     docs = list(pp.iter_wikitext_documents(rows))
-    assert [index for index, _ in docs] == [0, 1, 2]
-    assert "Article One" in docs[0][1] and "paragraph two" not in docs[0][1]
-    assert "paragraph two" in docs[1][1]
-    assert "Article Two" in docs[2][1]
+    assert [index for index, _ in docs] == [0, 1]
+    assert "Article One" in docs[0][1] and "paragraph two" in docs[0][1]
+    assert "Section" in docs[0][1] and "Article Two" not in docs[0][1]
+    assert "Article Two" in docs[1][1]
 
     token_docs = [[1, 2, 3, 4, 5], [6, 7, 8, 9, 10, 11, 12], [13, 14]]
     pool = pp.build_non_overlapping_window_pool(token_docs, 4)
@@ -242,12 +303,106 @@ def test_prepare_windows_loads_only_train_and_validation_splits() -> None:
     assert [call[2] for call in calls] == ["train", "validation"]
     assert prepared["splits_loaded"] == ["train", "validation"]
     assert prepared["test_split_loaded"] is False
+    assert prepared["dataset_loading"]["mode"] == "injected_dataset_loader"
+    assert prepared["train_selection"]["articles_touched"] >= 1
+    assert prepared["train_selection"]["window_length_min"] >= 1
+    assert prepared["validation_selection"]["window_length_min"] >= 1
     assert prepared["train_selection"]["eligible_rows"] == config.train_rows
     assert prepared["validation_selection"]["eligible_rows"] == config.validation_rows
     assert prepared["pad_token_id"] == 0
     assert prepared["pad_token_source"] == "eos_token_id"
     assert sum(w.length for w in prepared["train_windows"]) == config.train_rows
     assert sum(w.length for w in prepared["validation_windows"]) == config.validation_rows
+
+
+def test_explicit_split_parquet_selection_never_downloads_test() -> None:
+    files = [
+        "wikitext-2-raw-v1/train-00000-of-00001.parquet",
+        "wikitext-2-raw-v1/validation-00000-of-00001.parquet",
+        "wikitext-2-raw-v1/test-00000-of-00001.parquet",
+        "README.md",
+    ]
+    calls = {"list": [], "download": [], "load": []}
+
+    class FakeHubApi:
+        def list_repo_files(self, repo_id, *, repo_type, revision):
+            calls["list"].append((repo_id, repo_type, revision))
+            return files
+
+    def fake_download(*, repo_id, filename, repo_type, revision):
+        calls["download"].append((repo_id, filename, repo_type, revision))
+        return f"/synthetic/cache/{filename}"
+
+    def fake_parquet_loader(data_files):
+        calls["load"].append(dict(data_files))
+        return {split: [{"text": f"{split} row"}] for split in data_files}
+
+    config = _small_config(
+        model_id="EleutherAI/pythia-1b",
+        tokenizer_id="EleutherAI/pythia-1b",
+        dataset_id="Salesforce/wikitext",
+        dataset_config_name="wikitext-2-raw-v1",
+    )
+    revisions = {
+        "dataset": {
+            "repo_id": "Salesforce/wikitext",
+            "config_name": "wikitext-2-raw-v1",
+            "requested_revision": "main",
+            "resolved_revision": "dataset-sha",
+        }
+    }
+    splits, metadata = pp.load_dataset_splits(
+        config,
+        revisions,
+        hub_api=FakeHubApi(),
+        download_fn=fake_download,
+        parquet_loader=fake_parquet_loader,
+    )
+    assert set(splits) == {"train", "validation"}
+    assert calls["list"] == [("Salesforce/wikitext", "dataset", "dataset-sha")]
+    downloaded = [call[1] for call in calls["download"]]
+    assert downloaded == [
+        "wikitext-2-raw-v1/train-00000-of-00001.parquet",
+        "wikitext-2-raw-v1/validation-00000-of-00001.parquet",
+    ]
+    assert all("test" not in name for name in downloaded)
+    assert set(calls["load"][0]) == {"train", "validation"}
+    assert all("test" not in path for paths in calls["load"][0].values() for path in paths)
+    assert metadata["mode"] == "explicit_split_parquet"
+    assert metadata["test_split_loaded"] is False
+    assert metadata["splits_loaded"] == ["train", "validation"]
+    assert metadata["repo_parquet_files_ignored_count"] == 1
+    assert "test" not in str(metadata["selected_relative_files"])
+
+
+def test_pythia_tokenizer_uses_same_resolved_revision_as_checkpoint() -> None:
+    calls = []
+
+    class FakeApi:
+        def model_info(self, repo_id, revision="main"):
+            calls.append((repo_id, revision))
+            return SimpleNamespace(sha="same-pythia-sha")
+
+        def dataset_info(self, repo_id, revision="main"):
+            return SimpleNamespace(sha="dataset-sha")
+
+    config = _small_config(
+        model_id="EleutherAI/pythia-1b",
+        tokenizer_id="EleutherAI/pythia-1b",
+        dataset_id="Salesforce/wikitext",
+        dataset_config_name="wikitext-2-raw-v1",
+    )
+    revisions = pp.resolve_revisions(config, api=FakeApi())
+    assert calls == [("EleutherAI/pythia-1b", "main")]
+    assert revisions["model"]["resolved_revision"] == "same-pythia-sha"
+    assert revisions["tokenizer"]["resolved_revision"] == "same-pythia-sha"
+    with pytest.raises(pp.PythiaProjectionError, match="tokenizer_revision"):
+        bad = _small_config(
+            model_id="EleutherAI/pythia-1b",
+            tokenizer_id="EleutherAI/pythia-1b",
+            tokenizer_revision="other",
+        )
+        pp.resolve_revisions(bad, api=FakeApi())
 
 
 def test_scoped_hook_cleanup_and_capture_mask_selection() -> None:
@@ -385,6 +540,10 @@ def test_target_module_validation_and_reference_model_loader_mock() -> None:
     assert loader_calls[0][1]["revision"] == "resolved-model-sha"
     assert loader_calls[0][1]["torch_dtype"] is torch.bfloat16
     assert target_info["stored_weight_shape"] == [8, 12]
+    assert "module" in target_info and target_info["module"] is info["module"]
+    assert target_info["bf16_loading_kwarg"] == "torch_dtype"
+    assert target_info["model_eval_mode"] is True
+    assert target_info["parameters_require_grad"] is False
     assert "torch" in software and "python" in software
 
     class ModelWithHead(torch.nn.Module):
@@ -533,6 +692,16 @@ def test_offline_full_fixture_writes_compact_outputs_without_weights_or_text(tmp
     assert metadata["data"]["train_selection"]["eligible_rows"] == config.train_rows
     assert metadata["data"]["validation_selection"]["eligible_rows"] == config.validation_rows
     assert metadata["data"]["test_split_loaded"] is False
+    assert metadata["data"]["dataset_loading"]["splits_loaded"] == ["train", "validation"]
+    assert metadata["data"]["train_selection"]["articles_touched"] >= 1
+    assert metadata["data"]["validation_selection"]["articles_touched"] >= 1
+    assert metadata["data"]["train_selection"]["window_length_min"] >= 1
+    assert metadata["data"]["validation_selection"]["window_length_max"] <= config.window_tokens
+    assert metadata["forward_mode"]["target_module_eval_mode"] is True
+    assert metadata["forward_mode"]["cache_disabled"] is True
+    assert metadata["capture"]["module_equivalence"]["actual_dense_module_called_outside_hook"] is True
+    assert metadata["capture"]["module_equivalence"]["module_eval_mode"] is True
+    assert metadata["preparation_comparison"]["cpu_backend"]["reused_for_experiment"] is True
     assert metadata["activation_metric"]["lambda_reg"] > 0.0
     assert metadata["activation_metric"]["alpha"] == pytest.approx(config.alpha)
     assert metadata["preparation_comparison"]["cpu_backend"]["status"] == "completed"
@@ -564,7 +733,7 @@ def test_offline_full_fixture_writes_compact_outputs_without_weights_or_text(tmp
             assert "andrestroiano" not in text
 
 
-def test_cpu_svd_preparation_comparison_and_spawn_path() -> None:
+def test_cpu_svd_preparation_comparison_and_spawn_path(monkeypatch: pytest.MonkeyPatch) -> None:
     torch = pytest.importorskip("torch")
     weight = torch.randn(8, 5, dtype=torch.float32)
     completed = pp.measure_cpu_economy_svd(weight, threads=2, timeout_seconds=10.0)
@@ -583,13 +752,30 @@ def test_cpu_svd_preparation_comparison_and_spawn_path() -> None:
     metadata, reusable_state = pp.compare_economy_svd_backends(
         weight, device="cpu", cpu_threads=2, cpu_time_bound_seconds=10.0
     )
-    assert reusable_state is None
+    assert reusable_state is not None
+    assert reusable_state.input_features == 8 and reusable_state.output_features == 5
     assert metadata["gpu_unavailable"] is True
     assert metadata["gpu_backend"]["status"] == "not_run"
     assert metadata["cpu_backend"]["status"] == "completed"
+    assert metadata["cpu_backend"]["mode"] == "in_process_cpu_only_fixture"
+    assert metadata["cpu_backend"]["reused_for_experiment"] is True
     assert metadata["transfer"] is None
     assert metadata["weight_shape"] == [8, 5]
     assert metadata["weight_dtype"] == "torch.float32"
+
+    # A CPU child-process exception/timeout is isolated from GPU continuation logic.
+    original_measure = pp.measure_cpu_economy_svd
+    monkeypatch.setattr(
+        pp,
+        "measure_cpu_economy_svd",
+        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("child failed")),
+    )
+    guarded = pp._guarded_cpu_svd_comparison(
+        weight, threads=2, timeout_seconds=1.0
+    )
+    assert guarded["status"] == "failed"
+    assert "child failed" in guarded["error"]
+    monkeypatch.setattr(pp, "measure_cpu_economy_svd", original_measure)
 
 
 def test_real_orchestrator_uses_train_validation_roles_and_records_setup(
@@ -618,6 +804,7 @@ def test_real_orchestrator_uses_train_validation_roles_and_records_setup(
         "pad_token_source": "eos_token_id",
         "splits_loaded": ["train", "validation"],
         "test_split_loaded": False,
+        "dataset_loading": {"mode": "test", "splits_loaded": ["train", "validation"], "test_split_loaded": False},
         "window_policy": {"seed": config.seed},
     }
     monkeypatch.setattr(pp, "prepare_sampled_windows", lambda *a, **k: prepared)
@@ -661,8 +848,56 @@ def test_real_orchestrator_uses_train_validation_roles_and_records_setup(
     assert captured_call["revisions"] == fake_revisions
     assert captured_call["data_metadata"]["test_split_loaded"] is False
     assert captured_call["data_metadata"]["splits_loaded"] == ["train", "validation"]
+    assert captured_call["data_metadata"]["dataset_loading"]["test_split_loaded"] is False
+    assert captured_call["data_metadata"]["model_forward_options"]["use_cache"] is False
     assert captured_call["setup_timings"]["model_load_seconds"] >= 0.0
     assert result["revisions"] == fake_revisions
+
+
+def test_real_orchestrator_with_actual_load_reference_model_and_tiny_fixture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    torch = pytest.importorskip("torch")
+    config = pp.offline_synthetic_config()
+    model = pp._make_synthetic_tiny_model(config)
+    train_windows, validation_windows, data_meta = pp._make_offline_synthetic_windows(config)
+    fake_revisions = {
+        "model": {"repo_id": config.model_id, "requested_revision": "synthetic", "resolved_revision": "m-sha"},
+        "tokenizer": {"repo_id": config.tokenizer_id, "requested_revision": "synthetic", "resolved_revision": "m-sha"},
+        "dataset": {"repo_id": config.dataset_id, "config_name": config.dataset_config_name, "requested_revision": "synthetic", "resolved_revision": "d-sha"},
+    }
+    monkeypatch.setattr(pp, "resolve_revisions", lambda config, api=None: fake_revisions)
+    monkeypatch.setattr(pp, "load_tokenizer_reference", lambda config, revisions: object())
+    prepared = {
+        "train_windows": train_windows,
+        "validation_windows": validation_windows,
+        "train_pool_counts": data_meta["train_pool_counts"],
+        "validation_pool_counts": data_meta["validation_pool_counts"],
+        "train_selection": data_meta["train_selection"],
+        "validation_selection": data_meta["validation_selection"],
+        "pad_token_id": 0,
+        "pad_token_source": "synthetic_pad_zero",
+        "splits_loaded": ["train", "validation"],
+        "test_split_loaded": False,
+        "dataset_loading": data_meta["dataset_loading"],
+        "window_policy": data_meta["window_policy"],
+    }
+    monkeypatch.setattr(pp, "prepare_sampled_windows", lambda *a, **k: prepared)
+    result = pp.run_real_pythia_projection(
+        config,
+        run_root=tmp_path,
+        device="cpu",
+        model_loader=lambda *a, **k: model,
+    )
+    assert result["status"] == "completed"
+    run_dir = Path(result["run_dir"])
+    metadata = json.loads((run_dir / "metadata.json").read_text(encoding="utf-8"))
+    assert metadata["counts"]["train_rows"] == config.train_rows
+    assert metadata["counts"]["validation_rows"] == config.validation_rows
+    assert metadata["data"]["dataset_loading"]["mode"] == "synthetic_offline_fixture"
+    assert metadata["target"]["module_name"] == "layers.0.mlp.dense_h_to_4h"
+    assert metadata["capture"]["module_equivalence"]["passed"] is True
+    assert all(check["passed"] for check in metadata["checks"])
 
 
 def test_modal_entry_is_bounded_and_offline_safe() -> None:
@@ -685,3 +920,4 @@ def test_modal_entry_is_bounded_and_offline_safe() -> None:
     assert "modal.Secret" not in source
     assert "modal.Volume" not in source
     assert "transformers" in source and "datasets" in source
+    assert "huggingface_hub" in source
