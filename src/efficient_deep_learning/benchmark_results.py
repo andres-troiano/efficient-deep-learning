@@ -580,6 +580,7 @@ def validate_raw_rows(
     comparisons: Sequence[ComparisonSpec],
     modes: Sequence[ReuseMode] = REUSE_MODES,
     timing_method: str | None = None,
+    paths: Sequence[str] = PATHS,
 ) -> dict[str, object]:
     """Validate completeness, uniqueness, timing, rotation coverage and linkage.
 
@@ -591,14 +592,21 @@ def validate_raw_rows(
         raise ValueError("raw observations are empty")
     comparisons = tuple(comparisons)
     modes = tuple(modes)
+    selected_paths = tuple(paths)
+    if not selected_paths or any(path not in PATHS for path in selected_paths):
+        raise ValueError(f"invalid paths {selected_paths!r}; expected subset of {PATHS}")
+    if len(set(selected_paths)) != len(selected_paths):
+        raise ValueError(f"paths must be unique, got {selected_paths}")
+    if ("dense" in selected_paths) != ("factored" in selected_paths):
+        raise ValueError("dense and factored paths must be validated together as a pair")
     for mode in modes:
         if mode not in REUSE_MODES:
             raise ValueError(f"unknown reuse mode {mode!r}")
-    counts = derive_counts(comparisons, config, modes)
+    counts = derive_counts(comparisons, config, modes, paths=selected_paths)
     expected_pairs = (
         len(comparisons) * len(modes) * config.blocks * config.groups_per_block
     )
-    expected_case_count = len(comparisons) * len(modes) * len(PATHS)
+    expected_case_count = len(comparisons) * len(modes) * len(selected_paths)
     group_keys: set[tuple[object, object, object]] = set()
     case_group_keys: set[tuple[object, object]] = set()
     case_rows: dict[str, list[Mapping[str, object]]] = defaultdict(list)

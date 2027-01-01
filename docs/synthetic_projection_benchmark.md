@@ -29,7 +29,7 @@ All tensors use standard PyTorch row-major linear layout, eager `torch.inference
 
 Operations are `X @ W.T` for dense, and `Z = X @ A.T` followed by `Z @ B.T` for the complete factored path. Transposed weight operands are precomputed views (`W.T`, `A.T`, `B.T`); no transpose or allocation happens inside timed groups.
 
-The dense, first and second weights for timing are independent seeded tensors (they are not required to approximate each other for a timing benchmark). Each tensor is generated with a `torch.Generator` on the target device using a stable SHA-256-derived seed from `(seed, comparison_id, tensor_label, slot)`. The same seed and comparison ID produce the same `X` and slot-0 weights in repeated and rotating modes, so mode comparisons share inputs and weights; different slots in the rotating pool use distinct seeds. Generation runs in float32 (or float64 for validation) and is cast to the requested dtype before timing.
+The dense, first and second weights for timing are independent seeded tensors (they are not required to approximate each other for a timing benchmark). Each tensor is generated with a `torch.Generator` on the target device using a stable SHA-256-derived seed from `(seed, comparison_id, tensor_label, slot)`. The same seed and comparison ID produce the same `X` and slot-0 weights in repeated and rotating modes, so mode comparisons share inputs and weights; different slots in the rotating pool use distinct seeds. Generation runs in float32 (or float64 for validation) and is cast to the requested dtype before timing. The optional `shared_dense_input_seeds=True` mode (used by the calibration study) seeds `X` and dense pool weights by workload shape `(M, K, N)` instead, so the same `M` reuses the same inputs and slot-0 dense weights across rank comparisons and reuse modes; factor seeds remain comparison-ID based. Path subsets (`dense`+`factored` together, optionally isolated `first`/`second`) and reproducible context/block shuffling are also available for phase-specific calibration and evaluation runs.
 
 ### Untimed numerical reconstruction check
 
@@ -204,6 +204,27 @@ uv run python experiments/profile_projection.py dry-run
 ```
 
 `experiments/modal_a10_profile.py` defines one bounded Modal function (`A10`, `max_containers=1`, `timeout=600`, `retries=0`) that first runs an unprofiled, warmed paired CUDA-event pass (existing five-block structure, identifiable new run IDs) in the same invocation, then captures separate `torch.profiler` CPU+CUDA traces with labeled ranges around short groups of prepared operators (16 repetitions covers two pool-8 cycles; no synchronization between the two products of a factored repetition). Profiled trace durations are perturbed illustrations, never performance evidence. Outputs and traces are saved to a new unique ignored directory under `artifacts/modal_profiling_runs/`; `torch.profiler` does not collect DRAM-traffic, occupancy, cache-hit or Tensor Core counters.
+
+### Effective Roofline calibration entry point
+
+`src/efficient_deep_learning/calibration.py` implements the pure split, fit, prediction and scoring logic; `calibration_runner.py` adds the PyTorch orchestration and `experiments/calibration_study.py` provides a local dry run without PyTorch, GPU, credentials or remote service:
+
+```bash
+# Split/phase/count/memory/prior-overlap dry run (still works without GPU extras)
+uv run python experiments/calibration_study.py dry-run
+```
+
+The study fits one effective Roofline triple per reuse mode, $T = \tau + \max(F/P_{\text{eff}}, Q/BW_{\text{eff}})$, to calibration-only path medians using equal-weight squared log-latency error: one dense median per calibration workload after collapsing rank comparisons by median, plus one median per isolated first and second product shape. Complete-factored timings, speedups, profiler data and evaluation outcomes are excluded from fitting. Modeled logical bytes $Q$ are the existing analytical counts, summed over the two sequential products for the factored path; fitted rates are effective parameters, not physical hardware measurements. Parameter bounds, multi-start convergence, boundary flags, local sensitivity/conditioning and compute/memory regime coverage are reported with the fitted values.
+
+Evaluation predictions for all phases are generated from the fitted parameters and saved, with a SHA-256 digest, before any evaluation timing starts. Context order is reproducibly shuffled per phase, dense/factored pairs remain adjacent, block rounds are reshuffled per context, and block order plus coarse context timestamps are recorded outside timed groups. Calibration block spread above 5% is flagged; blocks are never dropped and a material-defect assessment can stop the study before fitting/evaluation while preserving calibration outputs. Calibration timings all four paths; primary held-out (`M=8,512,2048` × five ranks), diagnostic held-out (`M=224,256` × ranks `512,1600`, including `r=1600`) and development (`M=1,128,1024` × five ranks, excluded from fit and held-out scores) time dense and complete factored paths only. Scoring reports factored latency MAPE, dense MAPE collapsed over unique `M`, speedup APE against the median paired ratio, direction accuracy/confusion counts and always-gain baseline, paired savings, block spread and dense drift across ranks.
+
+The bounded Modal entry point `experiments/modal_a10_calibration.py` uses one `A10` function (`max_containers=1`, `timeout=900` seconds, `retries=0`), returns a lossless compressed run archive plus predictions, and extracts it into a new unique ignored directory under `artifacts/modal_calibration_runs/`. Like the earlier Modal entries it must not be invoked by local tests or without explicit authorization after reviewing pricing and spend controls:
+
+```bash
+# Future command only after reviewing cost and explicit authorization
+uv sync --extra pilot
+modal run experiments/modal_a10_calibration.py
+```
 
 ### What remains unverified
 

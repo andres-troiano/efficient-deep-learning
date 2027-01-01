@@ -227,6 +227,7 @@ class PreparedComparison:
     operand_sets_by_path: Mapping[str, tuple[OperandSet, ...]]
     cases: Mapping[str, PreparedCase]
     seed: int
+    shared_dense_input_seeds: bool = False
 
 
 def _make_dispatch(
@@ -279,12 +280,17 @@ def prepare_comparison(
     device: str = "cpu",
     precision: str = "bfloat16",
     enforce_budget: bool = True,
+    shared_dense_input_seeds: bool = False,
 ) -> PreparedComparison:
     """Allocate seeded tensors, views, output buffers and operand sequences.
 
     The live tensor budget is checked before any benchmark tensor allocation.
     All setup, random generation, view creation and precomputation of the
-    isolated second-product input happen before warm-up and timing.
+    isolated second-product input happen before warm-up and timing. With
+    ``shared_dense_input_seeds=True``, input ``X`` and dense pool weights ``W``
+    are seeded by workload shape ``(M, K, N)`` rather than comparison ID, so the
+    same M shares X and slot-0 W across rank comparisons and reuse modes; factor
+    seeds remain comparison-ID based and therefore also match across modes.
     """
     if mode not in REUSE_MODES:
         raise ValueError(f"unknown reuse mode {mode!r}; expected one of {REUSE_MODES}")
@@ -310,6 +316,13 @@ def prepare_comparison(
     pool_sets = 1 if mode == "repeated_weights" else config.pool_size
     scales = tensor_scales(comparison)
 
+    if shared_dense_input_seeds:
+        x_seed_label = f"M{m}:K{k}:X"
+        dense_weight_seed_prefix = f"M{m}:N{n}:W"
+    else:
+        x_seed_label = f"{comparison.comparison_id}:X"
+        dense_weight_seed_prefix = f"{comparison.comparison_id}:W"
+
     with torch_module.inference_mode():
         x = _random_tensor(
             torch_module,
@@ -317,7 +330,7 @@ def prepare_comparison(
             scales["input"],
             device=device,
             dtype=dtype,
-            seed=_derive_seed(config.seed, f"{comparison.comparison_id}:X"),
+            seed=_derive_seed(config.seed, x_seed_label),
         )
         w_pool = tuple(
             _random_tensor(
@@ -326,7 +339,7 @@ def prepare_comparison(
                 scales["dense_weight"],
                 device=device,
                 dtype=dtype,
-                seed=_derive_seed(config.seed, f"{comparison.comparison_id}:W:{slot}"),
+                seed=_derive_seed(config.seed, f"{dense_weight_seed_prefix}:{slot}"),
             )
             for slot in range(pool_sets)
         )
@@ -429,6 +442,7 @@ def prepare_comparison(
         operand_sets_by_path=operand_sets_by_path,
         cases=cases,
         seed=config.seed,
+        shared_dense_input_seeds=shared_dense_input_seeds,
     )
 
 
@@ -442,11 +456,20 @@ def execute_groups(
             dispatch(operands)
 
 
-def warmup_comparison(torch_module: Any, prepared: PreparedComparison, warmup_executions: int) -> None:
-    """Run the configured warm-up executions for every path in inference mode."""
+def warmup_comparison(
+    torch_module: Any,
+    prepared: PreparedComparison,
+    warmup_executions: int,
+    paths: Sequence[str] = PATHS,
+) -> None:
+    """Run the configured warm-up executions for selected paths in inference mode."""
     warmup_executions = require_positive_int("warmup_executions", warmup_executions)
+    selected_paths = tuple(paths)
+    for path in selected_paths:
+        if path not in PATHS:
+            raise ValueError(f"unknown path {path!r}; expected one of {PATHS}")
     with torch_module.inference_mode():
-        for path in PATHS:
+        for path in selected_paths:
             identifier = case_id(prepared.comparison.comparison_id, prepared.reuse_mode, path)
             case = prepared.cases[identifier]
             operand = case.warmup_operand
@@ -866,13 +889,16 @@ def run_cuda_event_measurements(
     entries: Sequence[ScheduleEntry],
     *,
     timing_method: str = "cuda_event",
+    preserve_block_order: bool = False,
 ) -> list[dict[str, object]]:
     """Measure each group with CUDA events; synchronize only at block boundaries.
 
     Repetitions inside a group run back-to-back with no synchronization; the
     complete factored dispatch issues both ``mm`` calls on the same stream with
     no synchronization between them. Group elapsed time is divided by the
-    group's repetitions to form one observation.
+    group's repetitions to form one observation. With
+    ``preserve_block_order=True`` blocks execute in first-appearance order of
+    ``entries``; otherwise blocks execute in sorted label order.
     """
     if not prepared.device.startswith("cuda"):
         raise ValueError("CUDA event measurements require a CUDA device")
@@ -880,8 +906,9 @@ def run_cuda_event_measurements(
         raise CudaUnavailableError("CUDA event measurements requested without CUDA")
     measurements: list[dict[str, object]] = []
     blocks = _entries_by_block(entries)
+    block_order = list(blocks) if preserve_block_order else sorted(blocks)
     with torch_module.inference_mode():
-        for block in sorted(blocks):
+        for block in block_order:
             pending: list[tuple[ScheduleEntry, Any, Any]] = []
             for entry in blocks[block]:
                 case = prepared.cases[entry.case_id]
@@ -954,21 +981,34 @@ def measure_prepared_comparison(
     *,
     timing_mode: Literal["cuda_events", "cpu_perf_counter"],
     include_wall_timing: bool = False,
+    paths: Sequence[str] = PATHS,
+    preserve_block_order: bool = False,
 ) -> list[dict[str, object]]:
     """Warm up then measure one prepared comparison/mode in schedule order."""
+    selected_paths = tuple(paths)
+    for path in selected_paths:
+        if path not in PATHS:
+            raise ValueError(f"unknown path {path!r}; expected one of {PATHS}")
     for entry in entries:
         if (
             entry.mode != prepared.reuse_mode
             or entry.comparison_id != prepared.comparison.comparison_id
         ):
             raise ValueError("schedule entries do not match the prepared comparison/mode")
+        if entry.path not in selected_paths:
+            raise ValueError(f"schedule entry path {entry.path!r} is not in selected paths")
     with torch_module.inference_mode():
-        warmup_comparison(torch_module, prepared, config.warmup_executions)
+        warmup_comparison(torch_module, prepared, config.warmup_executions, paths=selected_paths)
         if timing_mode == "cuda_events":
             if not prepared.device.startswith("cuda"):
                 raise ValueError("cuda_events timing requires a CUDA prepared comparison")
             torch_module.cuda.synchronize()
-            measurements = run_cuda_event_measurements(torch_module, prepared, entries)
+            measurements = run_cuda_event_measurements(
+                torch_module,
+                prepared,
+                entries,
+                preserve_block_order=preserve_block_order,
+            )
             if include_wall_timing:
                 torch_module.cuda.synchronize()
                 measurements.extend(
@@ -1061,6 +1101,8 @@ def run_benchmark(
     precision: str = "bfloat16",
     threads: int = 1,
     include_wall_timing: bool = False,
+    paths: Sequence[str] = PATHS,
+    shared_dense_input_seeds: bool = False,
 ) -> dict[str, object]:
     """Run prepared paired measurements for every comparison and reuse mode.
 
@@ -1069,6 +1111,8 @@ def run_benchmark(
     untimed float64 reconstruction check runs on the target device first.
     Returns raw timing measurements and a metadata dictionary; summaries and
     analytical linkage are performed separately by :mod:`benchmark_results`.
+    ``paths`` selects which scheduled paths are warmed and measured (dense and
+    factored must be selected together); all four paths are the default.
     """
     if not comparisons:
         raise ValueError("at least one comparison is required")
@@ -1078,6 +1122,13 @@ def run_benchmark(
     for mode in modes:
         if mode not in REUSE_MODES:
             raise ValueError(f"unknown reuse mode {mode!r}; expected one of {REUSE_MODES}")
+    selected_paths = tuple(paths)
+    if not selected_paths or any(path not in PATHS for path in selected_paths):
+        raise ValueError(f"unknown path in {selected_paths!r}; expected subset of {PATHS}")
+    if len(set(selected_paths)) != len(selected_paths):
+        raise ValueError(f"paths must be unique, got {selected_paths}")
+    if ("dense" in selected_paths) != ("factored" in selected_paths):
+        raise ValueError("dense and factored paths must be selected together as a pair")
     if precision not in PRECISION_ELEMENT_BYTES:
         raise ValueError(
             f"unknown precision {precision!r}; expected one of {sorted(PRECISION_ELEMENT_BYTES)}"
@@ -1129,7 +1180,7 @@ def run_benchmark(
         "cuda_events" if device.startswith("cuda") else "cpu_perf_counter"
     )
     timing_method = "cuda_event" if timing_mode == "cuda_events" else "cpu_perf_counter_smoke"
-    full_schedule = build_schedule(comparisons, config, modes)
+    full_schedule = build_schedule(comparisons, config, modes, paths=selected_paths)
     grouped_entries: dict[tuple[str, str], list[ScheduleEntry]] = {}
     for entry in full_schedule:
         grouped_entries.setdefault((entry.mode, entry.comparison_id), []).append(entry)
@@ -1145,6 +1196,7 @@ def run_benchmark(
                 device=device,
                 precision=precision,
                 enforce_budget=True,
+                shared_dense_input_seeds=shared_dense_input_seeds,
             )
             entries = grouped_entries[(mode, comparison.comparison_id)]
             measurements.extend(
@@ -1155,11 +1207,12 @@ def run_benchmark(
                     config,
                     timing_mode=timing_mode,
                     include_wall_timing=include_wall_timing,
+                    paths=selected_paths,
                 )
             )
             del prepared
 
-    counts = derive_counts(comparisons, config, modes)
+    counts = derive_counts(comparisons, config, modes, paths=selected_paths)
     peak = peak_memory_estimate(comparisons, config, modes)
     example_scales = tensor_scales(comparisons[0])
     run_info: dict[str, object] = {
@@ -1171,6 +1224,8 @@ def run_benchmark(
         "device": device,
         "precision": precision,
         "bytes_per_element": PRECISION_ELEMENT_BYTES[precision],
+        "paths": list(selected_paths),
+        "shared_dense_input_seeds": bool(shared_dense_input_seeds),
         "reuse_modes": list(modes),
         "seed": config.seed,
         "blocks": config.blocks,

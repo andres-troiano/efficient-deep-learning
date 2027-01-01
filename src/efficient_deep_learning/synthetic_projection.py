@@ -26,7 +26,7 @@ import hashlib
 import math
 import random
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, Sequence
 
 from ._validation import require_positive_int
 
@@ -300,10 +300,25 @@ class ScheduleEntry:
     matrix_multiplications: int
 
 
+def _validate_paths(paths: Sequence[str]) -> tuple[PathName, ...]:
+    selected = tuple(paths)
+    if not selected:
+        raise ValueError("paths must contain at least one benchmark path")
+    for path in selected:
+        if path not in PATHS:
+            raise ValueError(f"unknown path {path!r}; expected one of {PATHS}")
+    if len(set(selected)) != len(selected):
+        raise ValueError(f"paths must be unique, got {selected}")
+    if ("dense" in selected) != ("factored" in selected):
+        raise ValueError("dense and factored paths must be scheduled together as a pair")
+    return selected  # type: ignore[return-value]
+
+
 def build_comparison_schedule(
     comparison: ComparisonSpec,
     mode: ReuseMode,
     config: BenchmarkConfig,
+    paths: Sequence[str] = PATHS,
 ) -> tuple[ScheduleEntry, ...]:
     """Build the randomized paired-block schedule for one comparison and mode.
 
@@ -316,8 +331,10 @@ def build_comparison_schedule(
     """
     if mode not in REUSE_MODES:
         raise ValueError(f"unknown reuse mode {mode!r}; expected one of {REUSE_MODES}")
+    selected_paths = _validate_paths(paths)
+    path_set = set(selected_paths)
     entries: list[ScheduleEntry] = []
-    group_indices = {path: 0 for path in PATHS}
+    group_indices = {path: 0 for path in selected_paths}
 
     for block in range(config.blocks):
         rng = random.Random(
@@ -325,7 +342,9 @@ def build_comparison_schedule(
         )
         order_in_block = 0
         for pair_index in range(config.groups_per_block):
-            pair_paths: list[PathName] = ["dense", "factored"]
+            pair_paths: list[PathName] = [
+                path for path in ("dense", "factored") if path in path_set
+            ]
             rng.shuffle(pair_paths)
             dense_case = case_id(comparison.comparison_id, mode, "dense")
             factored_case = case_id(comparison.comparison_id, mode, "factored")
@@ -356,8 +375,11 @@ def build_comparison_schedule(
                 group_indices[path] += 1
                 order_in_block += 1
 
-            isolated_paths: list[PathName] = ["first", "second"]
-            rng.shuffle(isolated_paths)
+            isolated_paths: list[PathName] = [
+                path for path in ("first", "second") if path in path_set
+            ]
+            if isolated_paths:
+                rng.shuffle(isolated_paths)
             for path in isolated_paths:
                 entries.append(
                     ScheduleEntry(
@@ -390,14 +412,18 @@ def build_schedule(
     comparisons: tuple[ComparisonSpec, ...] | list[ComparisonSpec],
     config: BenchmarkConfig,
     modes: tuple[ReuseMode, ...] | list[ReuseMode] = REUSE_MODES,
+    paths: Sequence[str] = PATHS,
 ) -> tuple[ScheduleEntry, ...]:
     """Build the full schedule, processing one comparison/mode context at a time."""
+    selected_paths = _validate_paths(paths)
     entries: list[ScheduleEntry] = []
     for mode in modes:
         if mode not in REUSE_MODES:
             raise ValueError(f"unknown reuse mode {mode!r}; expected one of {REUSE_MODES}")
         for comparison in comparisons:
-            entries.extend(build_comparison_schedule(comparison, mode, config))
+            entries.extend(
+                build_comparison_schedule(comparison, mode, config, paths=selected_paths)
+            )
     return tuple(entries)
 
 
@@ -476,6 +502,7 @@ def derive_counts(
     comparisons: tuple[ComparisonSpec, ...] | list[ComparisonSpec],
     config: BenchmarkConfig,
     modes: tuple[ReuseMode, ...] | list[ReuseMode] = REUSE_MODES,
+    paths: Sequence[str] = PATHS,
 ) -> PlanCounts:
     """Derive timed and warm-up counts from the schedule definition.
 
@@ -485,14 +512,15 @@ def derive_counts(
     from the default timed totals. Actual CUDA kernel launch counts require a
     trace and may differ from matrix-multiplication counts.
     """
+    selected_paths = _validate_paths(paths)
     n_comparisons = len(comparisons)
     n_modes = len(modes)
     n_configs = len(projection_configurations(comparisons))
-    n_cases = n_comparisons * n_modes * len(PATHS)
+    n_cases = n_comparisons * n_modes * len(selected_paths)
     groups_per_path = config.blocks * config.groups_per_block
     timed_groups = n_cases * groups_per_path
     operator_executions = timed_groups * config.repetitions
-    mm_per_context = sum(PATH_MATRIX_MULTIPLICATIONS[path] for path in PATHS)
+    mm_per_context = sum(PATH_MATRIX_MULTIPLICATIONS[path] for path in selected_paths)
     matrix_multiplications = (
         n_comparisons
         * n_modes
