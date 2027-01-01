@@ -195,6 +195,16 @@ Prepared remote definition:
 
 A timeout is not a billing cap. Review current A10 pricing, workspace spending limits and authorization before running the future pilot.
 
+### Focused profiling entry point
+
+A separate bounded profiling entry point targets only `M=128, r=512` (repeated and rotating modes) with `M=128, r=1024` repeated as a same-workload control; diagnostic and held-out shapes are excluded. Local dry run (no PyTorch, GPU, credentials or remote service):
+
+```bash
+uv run python experiments/profile_projection.py dry-run
+```
+
+`experiments/modal_a10_profile.py` defines one bounded Modal function (`A10`, `max_containers=1`, `timeout=600`, `retries=0`) that first runs an unprofiled, warmed paired CUDA-event pass (existing five-block structure, identifiable new run IDs) in the same invocation, then captures separate `torch.profiler` CPU+CUDA traces with labeled ranges around short groups of prepared operators (16 repetitions covers two pool-8 cycles; no synchronization between the two products of a factored repetition). Profiled trace durations are perturbed illustrations, never performance evidence. Outputs and traces are saved to a new unique ignored directory under `artifacts/modal_profiling_runs/`; `torch.profiler` does not collect DRAM-traffic, occupancy, cache-hit or Tensor Core counters.
+
 ### What remains unverified
 
 - The first authorized Modal pilot exercised the remote image build and pinned PyTorch/CUDA environment; other future revisions, devices and environments are not verified by that single run.

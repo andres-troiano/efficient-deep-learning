@@ -612,6 +612,7 @@ def test_remote_source_layout_imports_without_repo_or_private_files(tmp_path: Pa
         "from pathlib import Path; "
         "import efficient_deep_learning as package; "
         "from efficient_deep_learning import benchmark_results as results; "
+        "from efficient_deep_learning import projection_profiling as profiling; "
         f"root = Path({str(remote_root)!r}).resolve(); "
         "assert root in Path(package.__file__).resolve().parents; "
         "predictions = results.load_analytical_predictions("
@@ -620,6 +621,7 @@ def test_remote_source_layout_imports_without_repo_or_private_files(tmp_path: Pa
         "link = results.analytical_link(predictions, 'M1_r1536', 'factored'); "
         "assert link['analytical_flops'] == 31457280; "
         "assert abs(link['analytical_nominal_roofline_speedup'] - 1.066415143433292) < 1e-6; "
+        "assert profiling.build_profile_plan()['profile_counts']['labeled_capture_groups'] == 12; "
         "print(len(predictions))"
     )
     env = {"PYTHONPATH": str(remote_root / "src"), "PATH": "/usr/bin:/bin"}

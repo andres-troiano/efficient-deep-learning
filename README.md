@@ -53,7 +53,7 @@ The bounded Modal pilot is defined in `experiments/modal_a10_pilot.py`; it is ne
 | Path | Contents |
 |---|---|
 | `src/efficient_deep_learning/` | Reusable code. `projections.py` and `roofline.py`: analytical counts, thresholds, Roofline timing and speedup predictors. `synthetic_projection.py`: benchmark planning, schedules, rotation and memory estimates (pure Python). `projection_benchmark.py`: optional PyTorch operators, preparation, untimed sanity check and CUDA event/CPU smoke timing. `benchmark_results.py`: analytical linkage, summaries and run outputs. |
-| `experiments/` | `analytical_performance_model.py` (primary/diagnostic analytical grids, overhead sensitivity, figures) and `synthetic_projection_benchmark.py` (`dry-run`, `cpu-smoke`, `cuda-run` CLI). `modal_a10_pilot.py` is the optional future Modal entry point, not invoked locally. |
+| `experiments/` | `analytical_performance_model.py` (primary/diagnostic analytical grids, overhead sensitivity, figures), `synthetic_projection_benchmark.py` (`dry-run`, `cpu-smoke`, `cuda-run` CLI), `profile_projection.py` (profiling plan dry run) and optional Modal entry points `modal_a10_pilot.py` / `modal_a10_profile.py` (never invoked by local tests). |
 | `docs/` | Public methods and reproduction notes. |
 | `results/analytical/` | Curated analytical outputs: `primary_predictions.csv`, `product_breakdown.csv`, `overhead_sensitivity.csv`, `diagnostic_predictions.csv` and `figures/*.svg`. |
 | `tests/` | Automated checks for the analytical model, benchmark planning/operators/scheduling/budget/summaries, dry run and optional Modal definition (CUDA test marked and skipped without CUDA). |
