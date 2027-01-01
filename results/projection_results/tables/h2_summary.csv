@@ -1,0 +1,13 @@
+split_role,phase,reuse_mode,workload_rows,signs_by_rank_512_768_1024_1280_1536,largest_tested_rank_gt_one,all_tested_ranks_gt_one,no_tested_rank_gt_one,crossing_intervals,crossing_count,speedup_monotone_decreasing,near_tie_ranks
+development,development,repeated_weights,1,++++-,1280,false,false,1280-1536,1,true,1536
+primary_heldout,primary_heldout,repeated_weights,8,++++-,1280,false,false,1280-1536,1,true,1536
+development,development,repeated_weights,128,++++-,1280,false,false,1280-1536,1,true,
+primary_heldout,primary_heldout,repeated_weights,512,++++-,1280,false,false,1280-1536,1,true,1536
+development,development,repeated_weights,1024,+++++,1536,true,false,,0,true,1536
+primary_heldout,primary_heldout,repeated_weights,2048,++++-,1280,false,false,1280-1536,1,true,1536
+development,development,rotating_weights,1,++++-,1280,false,false,1280-1536,1,true,1536
+primary_heldout,primary_heldout,rotating_weights,8,+++++,1536,true,false,,0,true,1536
+development,development,rotating_weights,128,++++-,1280,false,false,1280-1536,1,true,
+primary_heldout,primary_heldout,rotating_weights,512,++++-,1280,false,false,1280-1536,1,true,1536
+development,development,rotating_weights,1024,+++++,1536,true,false,,0,true,1536
+primary_heldout,primary_heldout,rotating_weights,2048,++++-,1280,false,false,1280-1536,1,true,1536

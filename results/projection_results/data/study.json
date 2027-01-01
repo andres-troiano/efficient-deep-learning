@@ -1,0 +1,122 @@
+{
+  "study": "Empirical projection latency calibration and held-out evaluation",
+  "device": {
+    "name": "NVIDIA A10",
+    "compute_capability": "8.6",
+    "multiprocessor_count": 72,
+    "native_bfloat16": true
+  },
+  "software": {
+    "torch": "2.16.0+cu132",
+    "cuda": "13.2",
+    "cudnn": 92801
+  },
+  "precision": "bfloat16",
+  "bytes_per_element": 2,
+  "in_features": 2048,
+  "out_features": 8192,
+  "layout": "X[M,K], stored linear weight W.T[N,K]; dense X@W.T; factored (X@A.T)@B.T",
+  "reuse_modes": [
+    "repeated_weights",
+    "rotating_weights"
+  ],
+  "predictors": [
+    "flop_only",
+    "nominal_roofline",
+    "calibrated"
+  ],
+  "model": "T_us = tau_us + max(F/(peak_tflops*1e6), Q/(bandwidth_gbs*1e3))",
+  "fit_scope": "calibration-only dense/isolated-first/isolated-second path medians; fitted rates are effective model parameters, not physical measurements",
+  "timing": {
+    "method": "CUDA events",
+    "blocks": 5,
+    "groups_per_block": 20,
+    "repetitions_per_group": 10,
+    "warmup_executions_per_path": 20,
+    "pool_size": 8,
+    "profiling": false,
+    "wall_timing": false
+  },
+  "splits": {
+    "calibration": {
+      "workload_rows": [
+        4,
+        32,
+        64,
+        192,
+        320,
+        384,
+        768,
+        1536
+      ],
+      "ranks": [
+        512,
+        768,
+        1024,
+        1280,
+        1536
+      ],
+      "paths": [
+        "dense",
+        "factored",
+        "first",
+        "second"
+      ]
+    },
+    "primary_heldout": {
+      "workload_rows": [
+        8,
+        512,
+        2048
+      ],
+      "ranks": [
+        512,
+        768,
+        1024,
+        1280,
+        1536
+      ],
+      "paths": [
+        "dense",
+        "factored"
+      ]
+    },
+    "diagnostic_heldout": {
+      "workload_rows": [
+        224,
+        256
+      ],
+      "ranks": [
+        512,
+        1600
+      ],
+      "paths": [
+        "dense",
+        "factored"
+      ]
+    },
+    "development": {
+      "workload_rows": [
+        1,
+        128,
+        1024
+      ],
+      "ranks": [
+        512,
+        768,
+        1024,
+        1280,
+        1536
+      ],
+      "paths": [
+        "dense",
+        "factored"
+      ]
+    }
+  },
+  "calibration_stability_rules": {
+    "block_range_flag_pct": 5.0,
+    "material_defect_flagged_fraction_above": 0.25,
+    "material_defect_max_block_range_pct": 30.0
+  }
+}

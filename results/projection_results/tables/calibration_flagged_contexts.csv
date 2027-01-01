@@ -1,0 +1,2 @@
+reuse_mode,configuration_id,workload_rows,rank,measured_speedup_median,block_range_pct,block_max_deviation_pct,block_0_speedup_median,block_1_speedup_median,block_2_speedup_median,block_3_speedup_median,block_4_speedup_median
+rotating_weights,M32_r512,32,512,2.15088137397,5.78095288261,4.99602685162,2.15203904864,2.04342276298,2.16776420177,2.12938009704,2.16208786398

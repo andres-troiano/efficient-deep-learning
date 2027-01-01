@@ -6,13 +6,14 @@
 
 The repository currently contains an **analytical performance model** for dense and low-rank projections, applied to the Pythia-1B MLP expansion projection ($K = 2048 \to N = 8192$, BF16) on a nominal NVIDIA A10 BF16 dense configuration. It predicts operation counts, logical traffic, arithmetic intensity, break-even ranks, nominal Roofline times and projection speedups for 36 primary configurations (six workloads, one dense baseline and five factored ranks each), with a sensitivity analysis for hypothetical per-product overheads of 0, 2, 4 and 10 µs. Six separate diagnostic configurations near the dense ridge crossing ($M \in \{224, 256\}$, dense baseline plus ranks 512 and 1600) probe predictor disagreement and the non-monotonic speedup versus workload.
 
-All reported numbers are analytical predictions from nominal hardware specifications, not measured GPU latency. The 0–10 µs overheads are illustrative assumptions, not A10 measurements, and the overhead margin is a sensitivity measure under the assumed hardware rates and overhead model. No model quality, training or hardware measurements are reported yet.
+Analytical numbers are predictions from nominal hardware specifications, not measured GPU latency; the 0–10 µs overheads are illustrative assumptions. A curated empirical projection results page now reports a single unprofiled NVIDIA A10 CUDA-event study of synthetic projections, including calibrated effective-Roofline predictions, held-out primary/diagnostic scores, development coverage, H2 rank brackets, block variability and the focused profiling kernel-structure insight. Fitted rates there are effective model parameters, not physical hardware measurements; no model quality, training or language-model benchmark results are reported.
 
-The repository also contains an optional **PyTorch synthetic projection benchmark** with a local dry run, a labelled CPU smoke test and a bounded Modal entry point for a one-A10 pilot. It reuses the analytical shapes, identifiers and predictions and supports primary and separate diagnostic configurations. Local validation is CPU-only; a first authorized single A10 pilot was subsequently run with the bounded entry point, and its raw outputs are stored under ignored `artifacts/modal_pilot_runs/` (no curated public pilot results yet).
+The repository also contains an optional **PyTorch synthetic projection benchmark** with a local dry run, a labelled CPU smoke test and bounded Modal entry points; raw outputs remain under ignored `artifacts/`. A PyTorch low-rank operator module implements truncated and activation-aware SVD with streaming uncentered input moments and a small synthetic CPU example.
 
 - Analytical methodology: [`docs/analytical_performance_model.md`](docs/analytical_performance_model.md)
 - Curated analytical outputs: [`results/analytical/`](results/analytical/)
-- Synthetic benchmark and future pilot: [`docs/synthetic_projection_benchmark.md`](docs/synthetic_projection_benchmark.md)
+- Empirical projection results and offline regeneration: [`results/projection_results/`](results/projection_results/)
+- Synthetic benchmark methods: [`docs/synthetic_projection_benchmark.md`](docs/synthetic_projection_benchmark.md)
 
 ## Setup and tests
 
@@ -36,6 +37,13 @@ uv run python experiments/analytical_performance_model.py
 
 The analytical experiment is deterministic and rerunnable without private inputs.
 
+Regenerate the empirical projection tables and figure offline from the compact anonymized derived inputs under `results/projection_results/data/` (no raw run directory or private files needed), and run the small synthetic low-rank example:
+
+```bash
+OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 uv run python experiments/projection_results.py build
+OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 uv run python experiments/low_rank_operators.py
+```
+
 Local synthetic benchmark validation (no GPU or credentials required):
 
 ```bash
@@ -52,8 +60,9 @@ The bounded Modal pilot is defined in `experiments/modal_a10_pilot.py`; it is ne
 
 | Path | Contents |
 |---|---|
-| `src/efficient_deep_learning/` | Reusable code. `projections.py` and `roofline.py`: analytical counts, thresholds, Roofline timing and speedup predictors. `synthetic_projection.py`: benchmark planning, schedules, rotation and memory estimates (pure Python). `projection_benchmark.py`: optional PyTorch operators, preparation, untimed sanity check and CUDA event/CPU smoke timing. `benchmark_results.py`: analytical linkage, summaries and run outputs. |
-| `experiments/` | `analytical_performance_model.py` (primary/diagnostic analytical grids, overhead sensitivity, figures), `synthetic_projection_benchmark.py` (`dry-run`, `cpu-smoke`, `cuda-run` CLI), `profile_projection.py` (profiling plan dry run) and optional Modal entry points `modal_a10_pilot.py` / `modal_a10_profile.py` (never invoked by local tests). |
+| `src/efficient_deep_learning/` | Reusable code. `projections.py` and `roofline.py`: analytical counts, thresholds, Roofline timing and speedup predictors. `synthetic_projection.py`: benchmark planning, schedules, rotation and memory estimates (pure Python). `projection_benchmark.py`: optional PyTorch operators, preparation, untimed sanity check and CUDA event/CPU smoke timing. `benchmark_results.py`: analytical linkage, summaries and run outputs. `projection_results.py`: empirical per-cell outcomes, H2 summaries, confusion audit and offline public outputs. `low_rank.py`: optional PyTorch truncated and activation-aware SVD plus streaming input moments. |
+| `experiments/` | `analytical_performance_model.py` (primary/diagnostic analytical grids, overhead sensitivity, figures), `projection_results.py` (`derive`, `verify`, `build` empirical results CLI), `low_rank_operators.py` (synthetic low-rank numerical example), `synthetic_projection_benchmark.py` (`dry-run`, `cpu-smoke`, `cuda-run` CLI), `profile_projection.py` (profiling plan dry run) and optional Modal entry points (never invoked by local tests). |
 | `docs/` | Public methods and reproduction notes. |
 | `results/analytical/` | Curated analytical outputs: `primary_predictions.csv`, `product_breakdown.csv`, `overhead_sensitivity.csv`, `diagnostic_predictions.csv` and `figures/*.svg`. |
-| `tests/` | Automated checks for the analytical model, benchmark planning/operators/scheduling/budget/summaries, dry run and optional Modal definition (CUDA test marked and skipped without CUDA). |
+| `results/projection_results/` | Empirical projection results page, anonymized derived inputs, machine-readable tables and calibrated-prediction figure. |
+| `tests/` | Automated checks for the analytical model, benchmark planning/operators/scheduling/budget/summaries, empirical projection results, low-rank operators, dry runs and optional Modal definitions (CUDA test marked and skipped without CUDA). |

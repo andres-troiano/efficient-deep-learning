@@ -1,0 +1,4 @@
+group,context_count,flagged_count,flagged_fraction,median_block_range_pct,p95_block_range_pct,max_block_range_pct,material_defect,instability_pattern
+overall,80,1,0.0125,0.422313482899,3.3357751049,5.78095288261,false,isolated
+repeated_weights,40,0,0,0.422313482899,2.57719682036,4.74338693968,false,none
+rotating_weights,40,1,0.025,0.411921288375,3.78232060315,5.78095288261,false,isolated

@@ -1,0 +1,7 @@
+phase,reuse_mode,n_cells,median_of_cell_median_paired_saving_us,min_cell_median_paired_saving_us,min_cell,max_cell_median_paired_saving_us,max_cell,negative_cells,not_gain_or_tie_cells
+primary_heldout,repeated_weights,15,45.56799829,-20.2752113365,M2048_r1536,582.451176643,M2048_r512,2,3
+primary_heldout,rotating_weights,15,45.4591989517,-18.892860411,M2048_r1536,584.755206109,M2048_r512,2,2
+diagnostic_heldout,repeated_weights,4,25.0624015929,-11.878407001,M224_r1600,64.7167980672,M256_r512,2,2
+diagnostic_heldout,rotating_weights,4,25.0879973173,-12.185597419,M256_r1600,64.3072009087,M224_r512,2,2
+development,repeated_weights,15,23.3471989631,-4.81279790405,M128_r1536,310.528022051,M1024_r512,2,2
+development,rotating_weights,15,24.2688000202,-3.2768011093,M128_r1536,312.422418595,M1024_r512,2,2

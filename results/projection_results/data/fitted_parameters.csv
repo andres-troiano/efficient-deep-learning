@@ -1,0 +1,3 @@
+reuse_mode,tau_us,peak_tflops,bandwidth_gbs,objective_log_sse,log_rmse,converged,boundary_parameters,condition_number,weak_identification,compute_bound_count,memory_bound_count,n_observations,dense_observations,first_observations,second_observations
+repeated_weights,7.26213864982,53.5960387653,529.876545771,3.23046033016,0.19159795531,true,,21.3982193326,false,55,33,88,8,40,40
+rotating_weights,10.490288958,56.8448511228,553.141363553,2.15804617502,0.156599016564,true,,20.3512076568,false,55,33,88,8,40,40
