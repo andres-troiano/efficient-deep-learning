@@ -415,6 +415,7 @@ def _measurements_for_schedule(
         row = asdict(entry)
         row.update(
             {
+                "pool_slots": " ".join(["0"] * entry.repetitions),
                 "elapsed_s": seconds * entry.repetitions,
                 "seconds_per_rep": seconds,
                 "timing_method": timing_method,
@@ -575,3 +576,60 @@ def test_core_planning_and_results_import_without_torch_or_modal() -> None:
         [sys.executable, "-c", code], capture_output=True, text=True, check=False
     )
     assert completed.returncode == 0, completed.stderr
+
+
+def test_primary_only_prediction_loading_for_pilot_inputs(tmp_path: Path) -> None:
+    primary_csv = ANALYTICAL_DIR / "primary_predictions.csv"
+    (tmp_path / "primary_predictions.csv").write_bytes(primary_csv.read_bytes())
+    predictions = results.load_analytical_predictions(
+        tmp_path, include_diagnostic=False
+    )
+    assert len(predictions) == 36
+    assert all(entry["grid"] == "primary" for entry in predictions.values())
+    assert "M1_r1536" in predictions
+    assert "M224_r1600" not in predictions
+    with pytest.raises(FileNotFoundError, match="diagnostic_predictions.csv"):
+        results.load_analytical_predictions(tmp_path, include_diagnostic=True)
+
+
+def test_remote_source_layout_imports_without_repo_or_private_files(tmp_path: Path) -> None:
+    """Simulate the clean Modal container layout: only src/ and primary CSV."""
+    import shutil
+
+    remote_root = tmp_path / "remote_root"
+    shutil.copytree(
+        REPO_ROOT / "src" / "efficient_deep_learning",
+        remote_root / "src" / "efficient_deep_learning",
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+    )
+    analytical_dir = remote_root / "results" / "analytical"
+    analytical_dir.mkdir(parents=True)
+    shutil.copy2(
+        ANALYTICAL_DIR / "primary_predictions.csv",
+        analytical_dir / "primary_predictions.csv",
+    )
+    code = (
+        "from pathlib import Path; "
+        "import efficient_deep_learning as package; "
+        "from efficient_deep_learning import benchmark_results as results; "
+        f"root = Path({str(remote_root)!r}).resolve(); "
+        "assert root in Path(package.__file__).resolve().parents; "
+        "predictions = results.load_analytical_predictions("
+        "results.default_analytical_dir(), include_diagnostic=False); "
+        "assert len(predictions) == 36; "
+        "link = results.analytical_link(predictions, 'M1_r1536', 'factored'); "
+        "assert link['analytical_flops'] == 31457280; "
+        "assert abs(link['analytical_nominal_roofline_speedup'] - 1.066415143433292) < 1e-6; "
+        "print(len(predictions))"
+    )
+    env = {"PYTHONPATH": str(remote_root / "src"), "PATH": "/usr/bin:/bin"}
+    completed = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.strip() == "36"

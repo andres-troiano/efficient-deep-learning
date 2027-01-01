@@ -8,7 +8,7 @@ The repository currently contains an **analytical performance model** for dense 
 
 All reported numbers are analytical predictions from nominal hardware specifications, not measured GPU latency. The 0–10 µs overheads are illustrative assumptions, not A10 measurements, and the overhead margin is a sensitivity measure under the assumed hardware rates and overhead model. No model quality, training or hardware measurements are reported yet.
 
-The repository also contains an optional **PyTorch synthetic projection benchmark** with a local dry run, a labelled CPU smoke test and a prepared bounded Modal entry point for a future one-A10 pilot. It reuses the analytical shapes, identifiers and predictions, supports primary and separate diagnostic configurations, and has been validated locally only; no CUDA or remote Modal run has been executed.
+The repository also contains an optional **PyTorch synthetic projection benchmark** with a local dry run, a labelled CPU smoke test and a bounded Modal entry point for a one-A10 pilot. It reuses the analytical shapes, identifiers and predictions and supports primary and separate diagnostic configurations. Local validation is CPU-only; a first authorized single A10 pilot was subsequently run with the bounded entry point, and its raw outputs are stored under ignored `artifacts/modal_pilot_runs/` (no curated public pilot results yet).
 
 - Analytical methodology: [`docs/analytical_performance_model.md`](docs/analytical_performance_model.md)
 - Curated analytical outputs: [`results/analytical/`](results/analytical/)
@@ -46,7 +46,7 @@ uv run python experiments/synthetic_projection_benchmark.py dry-run
 uv run python experiments/synthetic_projection_benchmark.py cpu-smoke
 ```
 
-The future bounded Modal pilot is prepared in `experiments/modal_a10_pilot.py` and has not been run here; see the [synthetic benchmark documentation](docs/synthetic_projection_benchmark.md) for its bounds, environment, source inclusion and unverified items.
+The bounded Modal pilot is defined in `experiments/modal_a10_pilot.py`; it is never invoked by local tests. See the [synthetic benchmark documentation](docs/synthetic_projection_benchmark.md) for its bounds, environment, source inclusion, the first authorized run and remaining unverified items.
 
 ## Repository map
 

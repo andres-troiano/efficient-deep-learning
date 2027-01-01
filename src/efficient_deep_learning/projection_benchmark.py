@@ -22,6 +22,7 @@ from __future__ import annotations
 import hashlib
 import math
 import platform
+import subprocess
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, Literal, Mapping, Sequence
@@ -65,11 +66,31 @@ EVIDENCE_SCOPES: dict[str, str] = {
 }
 SANITY_TOLERANCE = 1e-9
 SANITY_DIMS = {"M": 3, "K": 5, "N": 7, "r": 3}
+BF16_SANITY_DIMS = {"M": 8, "K": 32, "N": 64, "r": 16}
+BF16_SANITY_TOLERANCE_RELATIVE_FROBENIUS = 0.02
+EXPECTED_A10_NAME_SUBSTRING = "A10"
+EXPECTED_A10_CAPABILITY = "8.6"
 MAX_LOCAL_THREADS = 2
 
 
 class CudaUnavailableError(RuntimeError):
     """Raised when a CUDA device is requested but PyTorch reports no CUDA."""
+
+
+class DeviceCompatibilityError(RuntimeError):
+    """Raised when the target device or precision is not supported or expected."""
+
+    def __init__(self, message: str, diagnostics: Mapping[str, object]) -> None:
+        self.diagnostics = dict(diagnostics)
+        super().__init__(message)
+
+
+class PreflightCheckError(RuntimeError):
+    """Raised when an untimed numerical sanity check fails before timing."""
+
+    def __init__(self, message: str, diagnostics: Mapping[str, object]) -> None:
+        self.diagnostics = dict(diagnostics)
+        super().__init__(message)
 
 
 def import_torch() -> Any:
@@ -175,11 +196,12 @@ class OperandSet:
 
 @dataclass(frozen=True)
 class PreparedCase:
-    """Precomputed operand groups and dispatch closure for one path case."""
+    """Precomputed operand groups, slot sequence and dispatch closure for one case."""
 
     case_id: str
     path: str
     groups: tuple[tuple[OperandSet, ...], ...]
+    group_slots: tuple[tuple[int, ...], ...]
     dispatch: Callable[[OperandSet], None]
     warmup_operand: OperandSet
 
@@ -384,6 +406,7 @@ def prepare_comparison(
                 case_id=identifier,
                 path=path,
                 groups=groups,
+                group_slots=slot_sequences,
                 dispatch=_make_dispatch(torch_module, path, x, buffers),
                 warmup_operand=operand_sets[0],
             )
@@ -429,6 +452,273 @@ def warmup_comparison(torch_module: Any, prepared: PreparedComparison, warmup_ex
             operand = case.warmup_operand
             for _ in range(warmup_executions):
                 case.dispatch(operand)
+
+
+def cuda_device_diagnostics(
+    torch_module: Any, device: str = "cuda"
+) -> dict[str, object]:
+    """Record GPU model, capability, BF16 support and driver when available."""
+    device = resolve_device(torch_module, device)
+    if not device.startswith("cuda"):
+        raise ValueError("CUDA device diagnostics require a CUDA device")
+    index = 0 if ":" not in device else int(device.split(":", 1)[1])
+    properties = torch_module.cuda.get_device_properties(index)
+    name = torch_module.cuda.get_device_name(index)
+    capability = f"{properties.major}.{properties.minor}"
+    if hasattr(torch_module.cuda, "is_bf16_supported"):
+        bf16_supported = bool(torch_module.cuda.is_bf16_supported())
+    else:  # pragma: no cover - older torch fallback
+        bf16_supported = False
+    driver_version = None
+    nvidia_smi_lines: list[str] = []
+    try:
+        completed = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-gpu=name,driver_version,memory.total",
+                "--format=csv,noheader",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if completed.returncode == 0:
+            nvidia_smi_lines = [
+                line.strip() for line in completed.stdout.splitlines() if line.strip()
+            ]
+            if nvidia_smi_lines:
+                parts = [part.strip() for part in nvidia_smi_lines[0].split(",")]
+                if len(parts) >= 2:
+                    driver_version = parts[1]
+    except (OSError, subprocess.SubprocessError):
+        nvidia_smi_lines = []
+    return {
+        "device": device,
+        "device_index": index,
+        "device_name": name,
+        "device_capability": capability,
+        "device_total_memory_bytes": int(getattr(properties, "total_memory", 0)),
+        "multi_processor_count": int(getattr(properties, "multi_processor_count", 0)),
+        "native_bf16_supported": bf16_supported,
+        "cuda_available": bool(torch_module.cuda.is_available()),
+        "device_count": int(torch_module.cuda.device_count()),
+        "cuda_driver_version": driver_version,
+        "nvidia_smi": nvidia_smi_lines,
+    }
+
+
+def require_expected_cuda_device(
+    torch_module: Any,
+    device: str = "cuda",
+    *,
+    expected_name_substring: str = EXPECTED_A10_NAME_SUBSTRING,
+    expected_capability: str = EXPECTED_A10_CAPABILITY,
+) -> dict[str, object]:
+    """Fail clearly when the CUDA device or native BF16 support is unexpected."""
+    diagnostics = cuda_device_diagnostics(torch_module, device)
+    checks = {
+        "name_matches": expected_name_substring.lower()
+        in str(diagnostics["device_name"]).lower(),
+        "capability_matches": diagnostics["device_capability"] == expected_capability,
+        "native_bf16_supported": bool(diagnostics["native_bf16_supported"]),
+    }
+    diagnostics["expected_name_substring"] = expected_name_substring
+    diagnostics["expected_capability"] = expected_capability
+    diagnostics["checks"] = checks
+    diagnostics["passed"] = all(checks.values())
+    if not diagnostics["passed"]:
+        raise DeviceCompatibilityError(
+            "unexpected CUDA device or unsupported precision: "
+            f"device_name={diagnostics['device_name']!r}, "
+            f"capability={diagnostics['device_capability']!r}, "
+            f"native_bf16_supported={diagnostics['native_bf16_supported']!r}; "
+            f"expected name containing {expected_name_substring!r}, capability "
+            f"{expected_capability!r} and native BF16 support. No fallback is used.",
+            diagnostics,
+        )
+    return diagnostics
+
+
+def bf16_sanity_check(
+    torch_module: Any,
+    device: str = "cuda",
+    seed: int = 0,
+) -> dict[str, object]:
+    """Untimed BF16 operator check against higher-precision rounded-operand references.
+
+    Uses the actual prepared operators, transposed views and preallocated
+    buffers on a small fixed shape. Dense and isolated products are compared
+    with CPU float64 references computed from the same BF16-rounded operands.
+    The complete factored path is compared with a float64 reference that
+    explicitly rounds the first-product intermediate to BF16 before the second
+    product, so intermediate BF16 rounding is accounted for rather than
+    requiring exact BF16 associativity. The unrounded float64 chain error is
+    also reported for information. Dense and factored outputs use independent
+    synthetic weights and are not required to be equal.
+    """
+    device = resolve_device(torch_module, device)
+    if device.startswith("cuda") and not bool(torch_module.cuda.is_bf16_supported()):
+        raise DeviceCompatibilityError(
+            "native BF16 support is required for the CUDA BF16 sanity check",
+            {"device": device, "native_bf16_supported": False},
+        )
+    m, k, n, r = (
+        BF16_SANITY_DIMS["M"],
+        BF16_SANITY_DIMS["K"],
+        BF16_SANITY_DIMS["N"],
+        BF16_SANITY_DIMS["r"],
+    )
+    specification = ComparisonSpec(
+        m, r, in_features=k, out_features=n, bytes_per_element=2
+    )
+    micro_config = BenchmarkConfig(
+        blocks=1,
+        groups_per_block=1,
+        repetitions=1,
+        warmup_executions=1,
+        pool_size=1,
+        seed=seed,
+        memory_budget_bytes=64 * 1024**2,
+    )
+    bf16 = torch_module.bfloat16
+    fp64 = torch_module.float64
+    cpu = "cpu"
+    with torch_module.inference_mode():
+        prepared = prepare_comparison(
+            torch_module,
+            specification,
+            "repeated_weights",
+            micro_config,
+            device=device,
+            precision="bfloat16",
+        )
+        # Execute the actual prepared closures and transposed views once each.
+        for path in PATHS:
+            case = prepared.cases[
+                case_id(specification.comparison_id, "repeated_weights", path)
+            ]
+            case.dispatch(case.warmup_operand)
+
+        buffers = prepared.buffers
+        expected_shapes = {
+            "y_dense": (m, n),
+            "y_factored": (m, n),
+            "z_first": (m, r),
+            "y_second": (m, n),
+            "z_iso": (m, r),
+        }
+        output_shapes = {
+            name: list(tuple(buffers[name].shape)) for name in expected_shapes
+        }
+        shapes_ok = all(
+            tuple(buffers[name].shape) == shape
+            for name, shape in expected_shapes.items()
+        )
+        outputs_finite = {
+            name: bool(torch_module.isfinite(buffers[name]).all().item())
+            for name in expected_shapes
+        }
+        finite_ok = all(outputs_finite.values())
+
+        # Move the BF16-rounded operands and outputs to CPU float64 (exact casts).
+        x_hi = prepared.x.detach().to(device=cpu, dtype=fp64)
+        w_hi = prepared.w_pool[0].detach().to(device=cpu, dtype=fp64)
+        a_hi = prepared.a_pool[0].detach().to(device=cpu, dtype=fp64)
+        b_hi = prepared.b_pool[0].detach().to(device=cpu, dtype=fp64)
+        y_dense = buffers["y_dense"].detach().to(device=cpu, dtype=fp64)
+        y_factored = buffers["y_factored"].detach().to(device=cpu, dtype=fp64)
+        z_first = buffers["z_first"].detach().to(device=cpu, dtype=fp64)
+        y_second = buffers["y_second"].detach().to(device=cpu, dtype=fp64)
+        z_iso = buffers["z_iso"].detach().to(device=cpu, dtype=fp64)
+
+        # Independent CPU float64 references using the same rounded BF16 operands.
+        ref_z = torch_module.matmul(x_hi, a_hi.T)
+        ref_y_dense = torch_module.matmul(x_hi, w_hi.T)
+        ref_y_second = torch_module.matmul(z_iso, b_hi.T)
+        ref_y_complete_unrounded = torch_module.matmul(ref_z, b_hi.T)
+        ref_z_rounded = ref_z.to(dtype=bf16).to(dtype=fp64)
+        ref_y_complete_rounded = torch_module.matmul(ref_z_rounded, b_hi.T)
+
+        def relative_frobenius(actual: Any, reference: Any) -> float:
+            denominator = max(float(reference.norm().item()), 1e-12)
+            return float((actual - reference).norm().item()) / denominator
+
+        def max_abs(actual: Any, reference: Any) -> float:
+            return float((actual - reference).abs().max().item())
+
+        relative_errors = {
+            "dense_vs_fp64_rounded_reference": relative_frobenius(
+                y_dense, ref_y_dense
+            ),
+            "prepared_iso_vs_fp64_rounded_reference": relative_frobenius(
+                z_iso, ref_z
+            ),
+            "isolated_first_vs_fp64_rounded_reference": relative_frobenius(
+                z_first, ref_z
+            ),
+            "isolated_second_vs_fp64_rounded_reference": relative_frobenius(
+                y_second, ref_y_second
+            ),
+            "complete_vs_fp64_rounded_intermediate_reference": relative_frobenius(
+                y_factored, ref_y_complete_rounded
+            ),
+            "complete_vs_fp64_unrounded_chain_reference": relative_frobenius(
+                y_factored, ref_y_complete_unrounded
+            ),
+        }
+        max_abs_errors = {
+            "dense_vs_fp64_rounded_reference": max_abs(y_dense, ref_y_dense),
+            "prepared_iso_vs_fp64_rounded_reference": max_abs(z_iso, ref_z),
+            "isolated_first_vs_fp64_rounded_reference": max_abs(z_first, ref_z),
+            "isolated_second_vs_fp64_rounded_reference": max_abs(y_second, ref_y_second),
+            "complete_vs_fp64_rounded_intermediate_reference": max_abs(
+                y_factored, ref_y_complete_rounded
+            ),
+        }
+
+    checked_relative_errors = [
+        relative_errors["dense_vs_fp64_rounded_reference"],
+        relative_errors["prepared_iso_vs_fp64_rounded_reference"],
+        relative_errors["isolated_first_vs_fp64_rounded_reference"],
+        relative_errors["isolated_second_vs_fp64_rounded_reference"],
+        relative_errors["complete_vs_fp64_rounded_intermediate_reference"],
+    ]
+    worst_relative_error = max(checked_relative_errors)
+    passed = (
+        shapes_ok
+        and finite_ok
+        and worst_relative_error <= BF16_SANITY_TOLERANCE_RELATIVE_FROBENIUS
+    )
+    return {
+        "dtype": "bfloat16",
+        "reference_dtype": "float64 on CPU",
+        "device": device,
+        "seed": seed,
+        "dimensions": dict(BF16_SANITY_DIMS),
+        "output_shapes": output_shapes,
+        "shapes_ok": shapes_ok,
+        "outputs_finite": outputs_finite,
+        "finite_ok": finite_ok,
+        "tolerance_relative_frobenius": BF16_SANITY_TOLERANCE_RELATIVE_FROBENIUS,
+        "relative_frobenius_errors": relative_errors,
+        "max_abs_errors": max_abs_errors,
+        "worst_checked_relative_error": worst_relative_error,
+        "passed": passed,
+        "timed": False,
+        "reference": (
+            "CPU float64 references from the same BF16-rounded operands; "
+            "complete-path pass criterion rounds the first-product intermediate "
+            "to BF16 before the second product. Dense and factored weights are "
+            "independent synthetic tensors."
+        ),
+        "operator_details": {
+            "uses_prepared_operators": True,
+            "uses_transposed_views": True,
+            "uses_preallocated_buffers": True,
+            "prepared_case_ids": sorted(prepared.cases),
+        },
+    }
 
 
 def reconstruction_sanity_check(
@@ -533,6 +823,7 @@ def _measurement_record(
     timing_method: str,
     device: str,
     precision: str,
+    pool_slots: Sequence[int],
 ) -> dict[str, object]:
     return {
         "mode": entry.mode,
@@ -551,6 +842,7 @@ def _measurement_record(
         "paired_with": entry.paired_with,
         "repetitions": entry.repetitions,
         "matrix_multiplications": entry.matrix_multiplications,
+        "pool_slots": " ".join(str(int(slot)) for slot in pool_slots),
         "elapsed_s": elapsed_s,
         "seconds_per_rep": elapsed_s / entry.repetitions,
         "timing_method": timing_method,
@@ -594,15 +886,16 @@ def run_cuda_event_measurements(
             for entry in blocks[block]:
                 case = prepared.cases[entry.case_id]
                 group = case.groups[entry.case_group_index]
+                slots = case.group_slots[entry.case_group_index]
                 start = torch_module.cuda.Event(enable_timing=True)
                 end = torch_module.cuda.Event(enable_timing=True)
                 start.record()
                 for operands in group:
                     case.dispatch(operands)
                 end.record()
-                pending.append((entry, start, end))
+                pending.append((entry, start, end, slots))
             torch_module.cuda.synchronize()
-            for entry, start, end in pending:
+            for entry, start, end, slots in pending:
                 elapsed_s = float(start.elapsed_time(end)) / 1000.0
                 measurements.append(
                     _measurement_record(
@@ -611,6 +904,7 @@ def run_cuda_event_measurements(
                         timing_method,
                         prepared.device,
                         prepared.precision,
+                        slots,
                     )
                 )
     return measurements
@@ -630,6 +924,7 @@ def run_perf_counter_measurements(
         for entry in entries:
             case = prepared.cases[entry.case_id]
             group = case.groups[entry.case_group_index]
+            slots = case.group_slots[entry.case_group_index]
             if synchronize_cuda:
                 torch_module.cuda.synchronize()
             started = time.perf_counter()
@@ -645,6 +940,7 @@ def run_perf_counter_measurements(
                     timing_method,
                     prepared.device,
                     prepared.precision,
+                    slots,
                 )
             )
     return measurements
@@ -716,21 +1012,43 @@ def environment_info(torch_module: Any, device: str) -> dict[str, object]:
         "device_name": "cpu",
         "device_capability": None,
         "device_total_memory_bytes": None,
+        "multi_processor_count": None,
+        "native_bf16_supported": None,
+        "cuda_driver_version": None,
+        "nvidia_smi": None,
     }
     if device.startswith("cuda") and bool(torch_module.cuda.is_available()):
-        torch_device = torch_module.device(device)
-        index = 0 if torch_device.index is None else int(torch_device.index)
-        properties = torch_module.cuda.get_device_properties(index)
+        diagnostics = cuda_device_diagnostics(torch_module, device)
         info.update(
             {
-                "device_name": torch_module.cuda.get_device_name(index),
-                "device_capability": f"{properties.major}.{properties.minor}",
-                "device_total_memory_bytes": int(properties.total_memory),
+                "device_name": diagnostics["device_name"],
+                "device_capability": diagnostics["device_capability"],
+                "device_total_memory_bytes": diagnostics["device_total_memory_bytes"],
+                "multi_processor_count": diagnostics["multi_processor_count"],
+                "native_bf16_supported": diagnostics["native_bf16_supported"],
+                "cuda_driver_version": diagnostics["cuda_driver_version"],
+                "nvidia_smi": diagnostics["nvidia_smi"],
                 "matmul_allow_tf32": bool(torch_module.backends.cuda.matmul.allow_tf32),
                 "cudnn_allow_tf32": bool(torch_module.backends.cudnn.allow_tf32),
             }
         )
     return info
+
+
+def cuda_memory_stats(torch_module: Any) -> dict[str, object] | None:
+    """Return CUDA allocator peak/current memory statistics, or None on CPU."""
+    if not bool(torch_module.cuda.is_available()):
+        return None
+    torch_module.cuda.synchronize()
+    free_bytes, total_bytes = torch_module.cuda.mem_get_info()
+    return {
+        "allocated_bytes": int(torch_module.cuda.memory_allocated()),
+        "reserved_bytes": int(torch_module.cuda.memory_reserved()),
+        "max_allocated_bytes": int(torch_module.cuda.max_memory_allocated()),
+        "max_reserved_bytes": int(torch_module.cuda.max_memory_reserved()),
+        "device_free_bytes": int(free_bytes),
+        "device_total_bytes": int(total_bytes),
+    }
 
 
 def run_benchmark(
@@ -774,6 +1092,11 @@ def run_benchmark(
     device = resolve_device(torch_module, device)
     if device == "cpu":
         configure_threads(torch_module, threads)
+    elif precision == "bfloat16" and not bool(torch_module.cuda.is_bf16_supported()):
+        raise DeviceCompatibilityError(
+            "native BF16 support is required for CUDA bfloat16 benchmarking; no fallback is used",
+            {"device": device, "precision": precision, "native_bf16_supported": False},
+        )
 
     # Enforce the memory budget for every context before allocating any tensors.
     estimates = estimate_plan_memory(comparisons, config, modes)
@@ -782,10 +1105,25 @@ def run_benchmark(
 
     sanity = reconstruction_sanity_check(torch_module, device=device, seed=config.seed)
     if not sanity["passed"]:
-        raise RuntimeError(
-            "untimed numerical reconstruction sanity check failed on device "
-            f"{device}: {sanity['errors']}"
+        raise PreflightCheckError(
+            "untimed float64 reconstruction sanity check failed on device "
+            f"{device}: {sanity['errors']}",
+            {"float64_sanity_check": sanity},
         )
+    bf16_sanity: dict[str, object] | None = None
+    if device.startswith("cuda") and precision == "bfloat16":
+        bf16_sanity = bf16_sanity_check(torch_module, device=device, seed=config.seed)
+        if not bf16_sanity["passed"]:
+            raise PreflightCheckError(
+                "untimed CUDA BF16 operator sanity check failed on device "
+                f"{device}: worst relative error={bf16_sanity['worst_checked_relative_error']}",
+                {
+                    "float64_sanity_check": sanity,
+                    "bf16_sanity_check": bf16_sanity,
+                },
+            )
+    if device.startswith("cuda"):
+        torch_module.cuda.reset_peak_memory_stats()
 
     timing_mode: Literal["cuda_events", "cpu_perf_counter"] = (
         "cuda_events" if device.startswith("cuda") else "cpu_perf_counter"
@@ -847,6 +1185,10 @@ def run_benchmark(
         "peak_memory_estimate": peak.as_dict(),
         "counts": counts.as_dict(),
         "sanity_check": sanity,
+        "bf16_sanity_check": bf16_sanity,
+        "cuda_memory": cuda_memory_stats(torch_module)
+        if device.startswith("cuda")
+        else None,
         "environment": environment_info(torch_module, device),
         "schedule_sha256": schedule_digest(full_schedule),
         "schedule_preview": schedule_preview(full_schedule),

@@ -16,7 +16,7 @@ import json
 import math
 import re
 import secrets
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable, Mapping, Sequence
@@ -30,6 +30,7 @@ from .synthetic_projection import (
     ReuseMode,
     build_schedule,
     case_id,
+    case_slot_sequences,
     diagnostic_comparisons,
     derive_counts,
     estimate_plan_memory,
@@ -62,6 +63,7 @@ RAW_FIELDS: tuple[str, ...] = (
     "paired_with",
     "repetitions",
     "matrix_multiplications",
+    "pool_slots",
     "elapsed_s",
     "seconds_per_rep",
     "timing_method",
@@ -153,6 +155,10 @@ SUMMARY_METADATA_FIELDS = (
     "device_name",
     "device_capability",
     "device_total_memory_bytes",
+    "multi_processor_count",
+    "native_bf16_supported",
+    "cuda_driver_version",
+    "nvidia_smi",
     "pair",
     "stream",
     "cache_policy",
@@ -177,6 +183,8 @@ SUMMARY_METADATA_FIELDS = (
     "memory_budget_estimate_mib",
     "memory_exclusions",
     "sanity_check",
+    "bf16_sanity_check",
+    "cuda_memory",
     "schedule_sha256",
     "schedule_preview",
 )
@@ -187,18 +195,24 @@ def default_analytical_dir() -> Path:
     return Path(__file__).resolve().parents[2] / "results" / "analytical"
 
 
-def load_analytical_predictions(predictions_dir: Path | str | None = None) -> dict[str, dict[str, object]]:
+def load_analytical_predictions(
+    predictions_dir: Path | str | None = None,
+    *,
+    include_diagnostic: bool = True,
+) -> dict[str, dict[str, object]]:
     """Load existing analytical prediction rows keyed by configuration ID.
 
     Both ``primary_predictions.csv`` and ``diagnostic_predictions.csv`` are
-    read; their configuration IDs are disjoint. Rows retain their source grid.
+    read by default; their configuration IDs are disjoint. Rows retain their
+    source grid. With ``include_diagnostic=False`` only the primary CSV is
+    required, which lets the pilot image include only the inputs it needs.
     """
     directory = Path(predictions_dir) if predictions_dir is not None else default_analytical_dir()
     merged: dict[str, dict[str, object]] = {}
-    for grid, filename in (
-        ("primary", "primary_predictions.csv"),
-        ("diagnostic", "diagnostic_predictions.csv"),
-    ):
+    sources = [("primary", "primary_predictions.csv")]
+    if include_diagnostic:
+        sources.append(("diagnostic", "diagnostic_predictions.csv"))
+    for grid, filename in sources:
         path = directory / filename
         if not path.is_file():
             raise FileNotFoundError(f"analytical prediction file not found: {path}")
@@ -312,6 +326,11 @@ def build_raw_rows(
         pool_policy = (
             "repeated_single_set" if mode == "repeated_weights" else f"rotating_pool_{pool_size}"
         )
+        raw_slots = measurement["pool_slots"]
+        if isinstance(raw_slots, str):
+            pool_slots = raw_slots
+        else:
+            pool_slots = " ".join(str(int(slot)) for slot in raw_slots)  # type: ignore[union-attr]
         row = {
             "run_id": run_id,
             "case_id": measurement["case_id"],
@@ -332,6 +351,7 @@ def build_raw_rows(
             "paired_with": measurement["paired_with"],
             "repetitions": measurement["repetitions"],
             "matrix_multiplications": measurement["matrix_multiplications"],
+            "pool_slots": pool_slots,
             "elapsed_s": float(measurement["elapsed_s"]),
             "seconds_per_rep": float(measurement["seconds_per_rep"]),
             "timing_method": measurement["timing_method"],
@@ -550,6 +570,260 @@ def summarize_raw_rows(
             }
         )
     return case_summaries, comparison_summaries
+
+
+def validate_raw_rows(
+    raw_rows: Sequence[Mapping[str, object]],
+    predictions: Mapping[str, Mapping[str, object]],
+    *,
+    config: BenchmarkConfig,
+    comparisons: Sequence[ComparisonSpec],
+    modes: Sequence[ReuseMode] = REUSE_MODES,
+    timing_method: str | None = None,
+) -> dict[str, object]:
+    """Validate completeness, uniqueness, timing, rotation coverage and linkage.
+
+    Raises ValueError/KeyError with a specific message on any failed invariant;
+    returns a compact validation summary for metadata on success. Matrix
+    multiplication counts are scheduled products, not profiler kernel launches.
+    """
+    if not raw_rows:
+        raise ValueError("raw observations are empty")
+    comparisons = tuple(comparisons)
+    modes = tuple(modes)
+    for mode in modes:
+        if mode not in REUSE_MODES:
+            raise ValueError(f"unknown reuse mode {mode!r}")
+    counts = derive_counts(comparisons, config, modes)
+    expected_pairs = (
+        len(comparisons) * len(modes) * config.blocks * config.groups_per_block
+    )
+    expected_case_count = len(comparisons) * len(modes) * len(PATHS)
+    group_keys: set[tuple[object, object, object]] = set()
+    case_group_keys: set[tuple[object, object]] = set()
+    case_rows: dict[str, list[Mapping[str, object]]] = defaultdict(list)
+    mode_methods: set[str] = set()
+    operator_executions = 0
+    matrix_multiplications = 0
+    for row in raw_rows:
+        missing = set(RAW_FIELDS) - set(row)
+        if missing:
+            raise ValueError(f"raw row missing fields: {sorted(missing)}")
+        method = str(row["timing_method"])
+        mode_methods.add(method)
+        if timing_method is not None and method != timing_method:
+            raise ValueError(
+                f"unexpected timing_method {method!r}; expected {timing_method!r}"
+            )
+        elapsed_s = float(row["elapsed_s"])
+        seconds_per_rep = float(row["seconds_per_rep"])
+        repetitions = int(row["repetitions"])
+        if not (math.isfinite(elapsed_s) and elapsed_s > 0.0):
+            raise ValueError(f"non-finite or non-positive elapsed_s: {elapsed_s!r}")
+        if not (math.isfinite(seconds_per_rep) and seconds_per_rep > 0.0):
+            raise ValueError(
+                f"non-finite or non-positive seconds_per_rep: {seconds_per_rep!r}"
+            )
+        if repetitions < 1:
+            raise ValueError(f"repetitions must be positive, got {repetitions}")
+        if not math.isclose(
+            seconds_per_rep, elapsed_s / repetitions, rel_tol=1e-9, abs_tol=1e-15
+        ):
+            raise ValueError(
+                "seconds_per_rep does not match elapsed_s / repetitions: "
+                f"{seconds_per_rep!r} vs {elapsed_s!r} / {repetitions}"
+            )
+        matrix_multiplications_per_rep = int(row["matrix_multiplications"])
+        operator_executions += repetitions
+        matrix_multiplications += repetitions * matrix_multiplications_per_rep
+        case_identifier = str(row["case_id"])
+        group_key = (case_identifier, int(row["block"]), int(row["pair_index"]))
+        if group_key in group_keys:
+            raise ValueError(f"duplicate timed group key: {group_key}")
+        group_keys.add(group_key)
+        group_index = int(row["case_group_index"])
+        case_group_key = (case_identifier, group_index)
+        if case_group_key in case_group_keys:
+            raise ValueError(f"duplicate case group index: {case_group_key}")
+        case_group_keys.add(case_group_key)
+        case_rows[case_identifier].append(row)
+
+        mode = str(row["reuse_mode"])
+        slots_text = str(row["pool_slots"])
+        try:
+            slots = [int(item) for item in slots_text.split()]
+        except ValueError as exc:
+            raise ValueError(f"invalid pool_slots value: {slots_text!r}") from exc
+        if len(slots) != repetitions:
+            raise ValueError(
+                f"pool_slots length {len(slots)} does not match repetitions {repetitions}"
+            )
+        if mode == "repeated_weights" and any(slot != 0 for slot in slots):
+            raise ValueError(f"repeated_weights case {case_identifier} used nonzero slots")
+        if mode == "rotating_weights" and any(
+            slot < 0 or slot >= config.pool_size for slot in slots
+        ):
+            raise ValueError(
+                f"rotating_weights case {case_identifier} used slot outside pool range"
+            )
+
+        path = str(row["path"])
+        workload = int(row["workload_rows"])
+        rank = int(row["rank"])
+        expected_configuration = (
+            f"M{workload}_dense" if path == "dense" else f"M{workload}_r{rank}"
+        )
+        if row["analytical_configuration_id"] != expected_configuration:
+            raise ValueError(
+                f"analytical_configuration_id mismatch for {case_identifier}: "
+                f"{row['analytical_configuration_id']!r} != {expected_configuration!r}"
+            )
+        if expected_configuration not in predictions:
+            raise KeyError(
+                f"missing analytical prediction for {expected_configuration!r}"
+            )
+        link = analytical_link(predictions, expected_configuration, path)
+        if int(row["modeled_flops"]) != int(link["analytical_flops"]):
+            raise ValueError(f"modeled_flops mismatch for {case_identifier}")
+        if int(row["modeled_logical_bytes"]) != int(link["analytical_logical_bytes"]):
+            raise ValueError(f"modeled_logical_bytes mismatch for {case_identifier}")
+        if int(row["analytical_weight_bytes"]) != int(link["analytical_weight_bytes"]):
+            raise ValueError(f"analytical_weight_bytes mismatch for {case_identifier}")
+        if row["configuration_grid"] != link["configuration_grid"]:
+            raise ValueError(f"configuration_grid mismatch for {case_identifier}")
+        if row["analytical_limiting_resource"] != link["analytical_limiting_resource"]:
+            raise ValueError(f"analytical limiting resource mismatch for {case_identifier}")
+
+    if len(raw_rows) != counts.timed_groups:
+        raise ValueError(
+            f"expected {counts.timed_groups} timed groups, found {len(raw_rows)}"
+        )
+    if operator_executions != counts.operator_executions:
+        raise ValueError(
+            f"expected {counts.operator_executions} operator executions, "
+            f"found {operator_executions}"
+        )
+    if matrix_multiplications != counts.matrix_multiplications:
+        raise ValueError(
+            f"expected {counts.matrix_multiplications} matrix multiplications, "
+            f"found {matrix_multiplications}"
+        )
+    if len(case_rows) != expected_case_count:
+        raise ValueError(
+            f"expected {expected_case_count} path cases, found {len(case_rows)}"
+        )
+
+    # Per-case block/group completeness and exact expected rotation coverage.
+    for case_identifier, rows in sorted(case_rows.items()):
+        if len(rows) != config.timed_groups_per_path:
+            raise ValueError(
+                f"case {case_identifier} has {len(rows)} groups; expected "
+                f"{config.timed_groups_per_path}"
+            )
+        group_indices = sorted(int(row["case_group_index"]) for row in rows)
+        if group_indices != list(range(config.timed_groups_per_path)):
+            raise ValueError(f"case {case_identifier} has incomplete group indices")
+        blocks = Counter(int(row["block"]) for row in rows)
+        if sorted(blocks) != list(range(config.blocks)):
+            raise ValueError(f"case {case_identifier} has incomplete blocks: {blocks}")
+        if any(blocks[block] != config.groups_per_block for block in range(config.blocks)):
+            raise ValueError(
+                f"case {case_identifier} does not have {config.groups_per_block} groups per block"
+            )
+        mode = str(rows[0]["reuse_mode"])
+        expected_slot_counter = Counter(
+            slot
+            for group in case_slot_sequences(
+                mode,  # type: ignore[arg-type]
+                config.timed_groups_per_path,
+                repetitions=config.repetitions,
+                pool_size=config.pool_size,
+            )
+            for slot in group
+        )
+        actual_slot_counter: Counter[int] = Counter()
+        for row in rows:
+            actual_slot_counter.update(
+                int(item) for item in str(row["pool_slots"]).split()
+            )
+        if actual_slot_counter != expected_slot_counter:
+            raise ValueError(
+                f"case {case_identifier} pool slot coverage mismatch: "
+                f"actual={dict(actual_slot_counter)} expected={dict(expected_slot_counter)}"
+            )
+
+    # Matched dense/factored pairs and unpaired isolated observations.
+    paired: dict[tuple[str, str, int, int], dict[str, Mapping[str, object]]] = defaultdict(dict)
+    for row in raw_rows:
+        path = str(row["path"])
+        if path in ("dense", "factored"):
+            key = (
+                str(row["reuse_mode"]),
+                str(row["comparison_id"]),
+                int(row["block"]),
+                int(row["pair_index"]),
+            )
+            if path in paired[key]:
+                raise ValueError(f"duplicate {path} row for pair {key}")
+            paired[key][path] = row
+        else:
+            if row.get("paired_with"):
+                raise ValueError(f"isolated path {path} must not have paired_with")
+    pair_count = 0
+    for key, entries in paired.items():
+        if set(entries) != {"dense", "factored"}:
+            raise ValueError(f"incomplete dense/factored pair {key}: {sorted(entries)}")
+        dense_row = entries["dense"]
+        factored_row = entries["factored"]
+        if (
+            dense_row.get("paired_with") != factored_row["case_id"]
+            or factored_row.get("paired_with") != dense_row["case_id"]
+        ):
+            raise ValueError(f"paired_with mismatch for dense/factored pair {key}")
+        pair_count += 1
+    if pair_count != expected_pairs:
+        raise ValueError(
+            f"expected {expected_pairs} dense/factored pairs, found {pair_count}"
+        )
+
+    mode_coverage: dict[str, dict[str, int]] = {}
+    for mode in modes:
+        counter: Counter[int] = Counter()
+        for row in raw_rows:
+            if row["reuse_mode"] == mode:
+                counter.update(
+                    int(item) for item in str(row["pool_slots"]).split()
+                )
+        mode_coverage[mode] = {str(slot): count for slot, count in sorted(counter.items())}
+        expected_slots = {0} if mode == "repeated_weights" else set(range(config.pool_size))
+        if set(counter) != expected_slots:
+            raise ValueError(
+                f"pool coverage for mode {mode!r} is {sorted(counter)}, "
+                f"expected {sorted(expected_slots)}"
+            )
+
+    return {
+        "valid": True,
+        "timed_groups": len(raw_rows),
+        "operator_executions": operator_executions,
+        "matrix_multiplications": matrix_multiplications,
+        "paired_dense_factored_pairs": pair_count,
+        "paired_rows": pair_count * 2,
+        "cases": len(case_rows),
+        "unique_timed_group_keys": len(group_keys),
+        "unique_case_group_keys": len(case_group_keys),
+        "all_times_finite_positive": True,
+        "timing_methods": sorted(mode_methods),
+        "pool_coverage_by_mode": mode_coverage,
+        "analytical_links_checked": len(raw_rows),
+        "analytical_configuration_ids": sorted(
+            {str(row["analytical_configuration_id"]) for row in raw_rows}
+        ),
+        "note": (
+            "Matrix multiplications are scheduled products, not profiler kernel "
+            "launch counts. Pool coverage is checked from recorded per-group slot sequences."
+        ),
+    }
 
 
 def _format_value(value: object, *, digits: int | None = None) -> object:
@@ -876,6 +1150,10 @@ def assemble_run_metadata(
         "device_name": environment.get("device_name"),
         "device_capability": environment.get("device_capability"),
         "device_total_memory_bytes": environment.get("device_total_memory_bytes"),
+        "multi_processor_count": environment.get("multi_processor_count"),
+        "native_bf16_supported": environment.get("native_bf16_supported"),
+        "cuda_driver_version": environment.get("cuda_driver_version"),
+        "nvidia_smi": environment.get("nvidia_smi"),
         "environment": environment,
         "pair": (
             "dense and complete factored paths randomized within each pair; "
@@ -918,6 +1196,8 @@ def assemble_run_metadata(
         "memory_budget_estimate_mib": run_info["memory_budget_estimate_mib"],
         "memory_exclusions": list(MEMORY_EXCLUSIONS),
         "sanity_check": run_info["sanity_check"],
+        "bf16_sanity_check": run_info.get("bf16_sanity_check"),
+        "cuda_memory": run_info.get("cuda_memory"),
         "schedule_sha256": run_info["schedule_sha256"],
         "schedule_preview": run_info["schedule_preview"],
         "device": run_info["device"],

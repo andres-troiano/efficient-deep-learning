@@ -30,6 +30,9 @@ def test_modal_pilot_is_bounded_and_specifies_environment_and_sources() -> None:
     assert module.PILOT_TIMEOUT_SECONDS == 1800
     assert module.PILOT_MAX_CONTAINERS == 1
     assert module.PILOT_RETRIES == 0
+    assert module.PILOT_TORCH_VERSION == "2.16.0"
+    assert module.PILOT_EXPECTED_GPU_NAME_SUBSTRING == "A10"
+    assert module.PILOT_EXPECTED_GPU_CAPABILITY == "8.6"
     assert module.APP_NAME == "efficient-deep-learning-a10-pilot"
     assert isinstance(module.app, modal.App)
     assert isinstance(module.image, modal.Image)
@@ -42,9 +45,12 @@ def test_modal_pilot_is_bounded_and_specifies_environment_and_sources() -> None:
     assert "max_containers=PILOT_MAX_CONTAINERS" in source
     assert "retries=PILOT_RETRIES" in source
     assert "gpu=PILOT_GPU" in source
-    assert 'uv_pip_install("torch==2.16.0")' in source
+    assert 'uv_pip_install(f"torch=={PILOT_TORCH_VERSION}")' in source
     assert 'REPO_ROOT / "src"' in source
-    assert 'REPO_ROOT / "results" / "analytical"' in source
+    assert 'REPO_ROOT / "results" / "analytical" / "primary_predictions.csv"' in source
+    assert "diagnostic_predictions.csv" not in source
+    assert "include_diagnostic=False" in source
+    assert "PILOT_EXPECTED_GPU_CAPABILITY = \"8.6\"" in source
     assert "@app.local_entrypoint()" in source
     # The remote function body must not be executed during import and no
     # credentials or secrets are stored in the script.

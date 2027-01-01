@@ -64,6 +64,115 @@ def _read_csv(path: Path) -> list[dict[str, str]]:
         return list(csv.DictReader(handle))
 
 
+def test_bf16_sanity_check_cpu_reference_logic() -> None:
+    check = benchmark.bf16_sanity_check(torch, device="cpu", seed=0)
+    assert check["passed"] is True
+    assert check["timed"] is False
+    assert check["dtype"] == "bfloat16"
+    assert check["device"] == "cpu"
+    assert check["dimensions"] == {"M": 8, "K": 32, "N": 64, "r": 16}
+    assert check["shapes_ok"] is True
+    assert check["finite_ok"] is True
+    assert all(check["outputs_finite"].values())
+    assert check["tolerance_relative_frobenius"] == 0.02
+    checked = check["relative_frobenius_errors"]
+    assert set(checked) == {
+        "dense_vs_fp64_rounded_reference",
+        "prepared_iso_vs_fp64_rounded_reference",
+        "isolated_first_vs_fp64_rounded_reference",
+        "isolated_second_vs_fp64_rounded_reference",
+        "complete_vs_fp64_rounded_intermediate_reference",
+        "complete_vs_fp64_unrounded_chain_reference",
+    }
+    assert check["worst_checked_relative_error"] <= 0.02
+    # Intermediate BF16 rounding is accounted for in the complete-path reference.
+    assert checked["complete_vs_fp64_rounded_intermediate_reference"] <= 0.02
+    assert checked["complete_vs_fp64_unrounded_chain_reference"] >= 0.0
+    assert set(check["max_abs_errors"]) == set(checked) - {
+        "complete_vs_fp64_unrounded_chain_reference"
+    }
+    assert check["operator_details"]["uses_prepared_operators"] is True
+    assert check["operator_details"]["uses_transposed_views"] is True
+    assert check["operator_details"]["uses_preallocated_buffers"] is True
+    assert len(check["operator_details"]["prepared_case_ids"]) == 4
+
+
+def test_cuda_device_gate_records_and_rejects_unexpected_devices() -> None:
+    class _Properties:
+        major = 8
+        minor = 6
+        total_memory = 24 * 1024**3
+        multi_processor_count = 72
+
+    class _Cuda:
+        @staticmethod
+        def is_available() -> bool:
+            return True
+
+        @staticmethod
+        def device_count() -> int:
+            return 1
+
+        @staticmethod
+        def get_device_properties(index: int) -> _Properties:
+            assert index == 0
+            return _Properties()
+
+        name = "NVIDIA A10"
+
+        @classmethod
+        def get_device_name(cls, index: int) -> str:
+            assert index == 0
+            return cls.name
+
+        @classmethod
+        def is_bf16_supported(cls) -> bool:
+            return cls.bf16
+
+    _Cuda.bf16 = True
+
+    class _FakeTorch:
+        cuda = _Cuda
+
+    diagnostics = benchmark.require_expected_cuda_device(
+        _FakeTorch(), "cuda", expected_name_substring="A10", expected_capability="8.6"
+    )
+    assert diagnostics["passed"] is True
+    assert diagnostics["device_name"] == "NVIDIA A10"
+    assert diagnostics["device_capability"] == "8.6"
+    assert diagnostics["native_bf16_supported"] is True
+    assert diagnostics["checks"] == {
+        "name_matches": True,
+        "capability_matches": True,
+        "native_bf16_supported": True,
+    }
+
+    _Cuda.name = "NVIDIA L4"
+    with pytest.raises(benchmark.DeviceCompatibilityError, match="unexpected CUDA device") as excinfo:
+        benchmark.require_expected_cuda_device(
+            _FakeTorch(), "cuda", expected_name_substring="A10", expected_capability="8.6"
+        )
+    assert excinfo.value.diagnostics["checks"]["name_matches"] is False
+    assert excinfo.value.diagnostics["checks"]["capability_matches"] is True
+
+    _Cuda.name = "NVIDIA A10"
+    _Properties.minor = 9
+    with pytest.raises(benchmark.DeviceCompatibilityError, match="unexpected CUDA device") as excinfo:
+        benchmark.require_expected_cuda_device(
+            _FakeTorch(), "cuda", expected_name_substring="A10", expected_capability="8.6"
+        )
+    assert excinfo.value.diagnostics["checks"]["name_matches"] is True
+    assert excinfo.value.diagnostics["checks"]["capability_matches"] is False
+    _Properties.minor = 6
+
+    _Cuda.name = "NVIDIA A10G"
+    _Cuda.bf16 = False
+    with pytest.raises(benchmark.DeviceCompatibilityError, match="native_bf16"):
+        benchmark.require_expected_cuda_device(
+            _FakeTorch(), "cuda", expected_name_substring="A10", expected_capability="8.6"
+        )
+
+
 def test_reconstruction_sanity_check_and_explicit_reconstructed_weight() -> None:
     sanity = benchmark.reconstruction_sanity_check(torch, device="cpu", seed=0)
     assert sanity["passed"] is True
@@ -419,6 +528,10 @@ def test_cpu_smoke_end_to_end_artifacts_and_analytical_linkage(
     assert metadata["sanity_check"]["timed"] is False
     assert metadata["sanity_check"]["device"] == "cpu"
     assert metadata["sanity_check"]["dtype"] == "float64"
+    assert metadata["bf16_sanity_check"] is None
+    assert metadata["cuda_memory"] is None
+    assert metadata["native_bf16_supported"] is None
+    assert metadata["cuda_driver_version"] is None
     assert metadata["environment"]["torch_version"] == torch.__version__
     assert metadata["layout"].startswith("row-major")
     assert metadata["working_set"]["peak_live_tensor_estimate"]["total_bytes"] == 88_136_704
@@ -497,6 +610,107 @@ def test_cpu_smoke_end_to_end_artifacts_and_analytical_linkage(
             assert row["analytical_configuration_id"] == "M1_dense"
         else:
             assert row["analytical_configuration_id"] == "M1_r512"
+
+
+def test_validate_raw_rows_for_cpu_smoke_and_reject_corruption(
+    cpu_smoke_outcome: dict[str, object],
+) -> None:
+    raw_rows: list[dict[str, object]] = cpu_smoke_outcome["raw_rows"]  # type: ignore[assignment]
+    predictions = results.load_analytical_predictions(REPO_ROOT / "results" / "analytical")
+    config = plan.BenchmarkConfig(
+        blocks=1,
+        groups_per_block=2,
+        repetitions=2,
+        warmup_executions=1,
+        pool_size=2,
+        seed=0,
+        memory_budget_bytes=1024 * 1024**2,
+    )
+    comparisons = [plan.ComparisonSpec(1, 512)]
+    validation = results.validate_raw_rows(
+        raw_rows,
+        predictions,
+        config=config,
+        comparisons=comparisons,
+        modes=("repeated_weights", "rotating_weights"),
+        timing_method="cpu_perf_counter_smoke",
+    )
+    assert validation["valid"] is True
+    assert validation["timed_groups"] == 16
+    assert validation["operator_executions"] == 32
+    assert validation["matrix_multiplications"] == 40
+    assert validation["paired_dense_factored_pairs"] == 4
+    assert validation["paired_rows"] == 8
+    assert validation["cases"] == 8
+    assert validation["all_times_finite_positive"] is True
+    assert validation["analytical_links_checked"] == 16
+    assert validation["pool_coverage_by_mode"]["repeated_weights"] == {"0": 16}
+    assert validation["pool_coverage_by_mode"]["rotating_weights"] == {"0": 8, "1": 8}
+
+    def copy_rows() -> list[dict[str, object]]:
+        return [dict(row) for row in raw_rows]
+
+    with pytest.raises(ValueError, match="expected 16 timed groups"):
+        results.validate_raw_rows(
+            copy_rows()[:-1],
+            predictions,
+            config=config,
+            comparisons=comparisons,
+            modes=("repeated_weights", "rotating_weights"),
+        )
+    duplicate = copy_rows()
+    duplicate.append(dict(duplicate[0]))
+    with pytest.raises(ValueError, match="duplicate timed group key"):
+        results.validate_raw_rows(
+            duplicate,
+            predictions,
+            config=config,
+            comparisons=comparisons,
+            modes=("repeated_weights", "rotating_weights"),
+        )
+    negative = copy_rows()
+    negative[0]["elapsed_s"] = -1.0
+    with pytest.raises(ValueError, match="non-finite or non-positive elapsed_s"):
+        results.validate_raw_rows(
+            negative,
+            predictions,
+            config=config,
+            comparisons=comparisons,
+            modes=("repeated_weights", "rotating_weights"),
+        )
+    bad_link = copy_rows()
+    bad_link[0]["analytical_configuration_id"] = "M999_dense"
+    with pytest.raises(ValueError, match="analytical_configuration_id mismatch"):
+        results.validate_raw_rows(
+            bad_link,
+            predictions,
+            config=config,
+            comparisons=comparisons,
+            modes=("repeated_weights", "rotating_weights"),
+        )
+    bad_slots = copy_rows()
+    for row in bad_slots:
+        if row["reuse_mode"] == "rotating_weights":
+            row["pool_slots"] = "0 0"
+    with pytest.raises(ValueError, match="pool slot coverage mismatch"):
+        results.validate_raw_rows(
+            bad_slots,
+            predictions,
+            config=config,
+            comparisons=comparisons,
+            modes=("repeated_weights", "rotating_weights"),
+        )
+    wrong_method = copy_rows()
+    wrong_method[0]["timing_method"] = "cuda_event"
+    with pytest.raises(ValueError, match="unexpected timing_method"):
+        results.validate_raw_rows(
+            wrong_method,
+            predictions,
+            config=config,
+            comparisons=comparisons,
+            modes=("repeated_weights", "rotating_weights"),
+            timing_method="cpu_perf_counter_smoke",
+        )
 
 
 def test_cli_dry_run_and_cuda_unavailable_do_not_allocate(

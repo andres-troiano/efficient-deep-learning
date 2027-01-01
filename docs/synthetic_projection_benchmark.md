@@ -1,6 +1,6 @@
 # Synthetic projection benchmark
 
-This document describes the optional PyTorch benchmark for synthetic transformer projections and its prepared, bounded Modal pilot for a future NVIDIA A10 run. It is a measurement instrument, not a report of GPU results. Local validation consists of planning/dry-run checks, numerical reconstruction checks, a tiny labelled CPU smoke test and the test suite. No GPU timing has been collected yet.
+This document describes the optional PyTorch benchmark for synthetic transformer projections and its prepared, bounded Modal pilot for an NVIDIA A10 run. It is a measurement instrument, not a report of GPU results. Local validation consists of planning/dry-run checks, numerical reconstruction checks, a tiny labelled CPU smoke test and the test suite. A first authorized single A10 pilot invocation has since been executed with this entry point; raw observations, metadata and summaries are stored under ignored `artifacts/modal_pilot_runs/` and are not curated public results.
 
 The benchmark reuses the shapes, configuration identifiers, analytical functions and curated predictions from the [analytical performance model](analytical_performance_model.md). Dense and factored timings are linked back to `results/analytical/primary_predictions.csv` or `diagnostic_predictions.csv`; the benchmark does not implement a second Roofline model.
 
@@ -42,6 +42,18 @@ Before warm-up and timing, `run_benchmark` executes a small float64 sanity check
 - the complete two-product path is checked against the same reference and against the dense result with reconstructed `W`.
 
 The maximum absolute error, tolerance ($10^{-9}$) and individual errors are recorded under `sanity_check` in run metadata. The run fails before timing if the check fails. The CPU test suite additionally validates the actual prepared operators on a small float64 example with an explicitly reconstructed `W = B @ A` copied into the dense pool.
+
+On a CUDA target, `run_benchmark` also runs an untimed BF16 operator check before warm-up or timing (`bf16_sanity_check`) using the actual prepared operators, transposed views and preallocated buffers on a small fixed shape `M=8, K=32, N=64, r=16`. It verifies finite, correctly shaped outputs and compares them with independent CPU float64 references computed from the same BF16-rounded operands:
+
+- dense and isolated first/second products against float64 references on the rounded operands;
+- the complete factored path against a float64 reference that explicitly rounds the first-product intermediate to BF16 before the second product, accounting for intermediate BF16 rounding; the unrounded-chain error is also reported;
+- dense and factored outputs use independent synthetic weights and are not required to be equal or to follow BF16 associativity.
+
+Pass tolerance is a relative Frobenius error of at most 2% on the checked rounded-operand references; all errors, shapes, finiteness flags and tolerances are recorded under `bf16_sanity_check`. Failure returns diagnostics and skips timing. A CUDA BF16 request without native BF16 support (`torch.cuda.is_bf16_supported()`) fails clearly with no fallback. The prepared Modal pilot additionally requires an `A10`-named device with capability `8.6` and native BF16 support; unexpected devices or precisions fail with diagnostics and no fallback.
+
+### Device and environment diagnostics
+
+Run metadata records the actual GPU model, compute capability, total memory, multiprocessor count, native BF16 support, PyTorch/CUDA/cuDNN versions, precision settings (float32 matmul precision and TF32 flags), and the CUDA driver version from `nvidia-smi` when that tool is available. CPU runs record the same fields as `None`/CPU values. Peak allocated and reserved CUDA allocator memory, plus device free/total memory, are recorded under `cuda_memory` after the benchmark contexts complete.
 
 ## Four paths and paired measurement
 
@@ -125,12 +137,14 @@ These are scheduled operator and matrix-multiplication counts, not launch counts
 Every run creates a new unique directory and refuses to overwrite existing files. Local runs write under ignored `artifacts/` (`artifacts/dry_runs`, `artifacts/cpu_smoke`, `artifacts/benchmarks`; Modal results are saved under `artifacts/modal_pilot_runs`).
 
 - `dry_run.json` — pilot configuration lists, excluded diagnostics, 72 case definitions, derived counts, schedule digest/preview, rotation example, memory estimate and analytical linkage check.
-- `metadata.json` — run ID, UTC timestamp, timing method and evidence scope, software/device versions, pairing and grouping rules, stream, precision, layout, reuse modes, pool policy/size, working set estimate and exclusions, seed, tensor scales, warm-up/blocks/groups/repetitions, counts, memory estimates, sanity check, schedule SHA-256 and schedule preview.
-- `raw_observations.csv` — one row per timed group with case ID, comparison ID, linked analytical configuration ID, grid, reuse mode, pool policy and set count, path, workload/rank, block, pair index, order in block, block entry index, per-case group index, paired-with case ID, repetitions, matrix multiplications, elapsed time, seconds per repetition, timing method, device, precision, layout, seed, modeled FLOPs, modeled logical bytes, analytical weight bytes, analytical nominal time and limiting resource.
+- `metadata.json` — run ID, UTC timestamp, timing method and evidence scope, software/device versions and driver/BF16 diagnostics, pairing and grouping rules, stream, cache policy, precision, layout, reuse modes, pool policy/size, working set estimate and exclusions, seed, tensor scales, warm-up/blocks/groups/repetitions, counts, memory estimates, float64 and BF16 sanity checks, CUDA memory statistics, schedule SHA-256 and schedule preview. Modal runs add device-gate checks, evidence validation, function duration and client elapsed time.
+- `raw_observations.csv` — one row per timed group with case ID, comparison ID, linked analytical configuration ID, grid, reuse mode, pool policy and set count, path, workload/rank, block, pair index, order in block, block entry index, per-case group index, paired-with case ID, repetitions, matrix multiplications, per-group pool slot sequence, elapsed time, seconds per repetition, timing method, device, precision, layout, seed, modeled FLOPs, modeled logical bytes, analytical weight bytes, analytical nominal time and limiting resource.
 - `summary_cases.csv` — per path case and timing method: observations, blocks, repetitions per group, median and p05/p95 seconds per repetition, between-block range and maximum-deviation percentages, block medians, modeled FLOPs/logical bytes, effective TFLOP/s (modeled FLOPs / median time), modeled logical bandwidth (modeled logical bytes / median time; not a hardware counter), and analytical fields.
 - `summary_comparisons.csv` — per comparison and timing method: paired dense/factored speedups (dense time / factored time) with median, p05/p95, between-block range/max deviation and block medians, dense/factored medians, plus the linked analytical FLOP-only speedup, nominal Roofline speedup and overhead margin.
 
 Percentiles use linear interpolation between sorted observations. Observations are group times divided by repetition count. Between-block range is $100(\max_b m_b - \min_b m_b)/m$, where $m_b$ is the median of block $b$ and $m$ is the overall median; maximum deviation is $100\max_b |m_b - m| / m$. Logical traffic and modeled FLOPs are modeled quantities, not hardware counter measurements. CPU smoke summaries carry the smoke timing label and are distinguished from CUDA event summaries.
+
+Before writing outputs, the pilot validates the raw observations for completeness, uniqueness, finite positive times, matched dense/factored pairs, complete block/group coverage, exact expected pool slot coverage (parsed from the recorded per-group slot sequences), and analytical configuration/FLOP/logical-byte linkage. The validation summary is stored under `evidence_validation`; scheduled matrix multiplications remain distinct from profiler kernel launch counts.
 
 ## Setup and commands
 
@@ -160,32 +174,32 @@ uv sync --extra pilot
 
 The dry run writes a new directory under `artifacts/dry_runs/` containing `dry_run.json`; it distinguishes 12 unique projection configurations from 9 paired comparisons for the full pilot plan. The CPU smoke run uses one comparison (`M=1`, rank 512), one block, two groups per block, two repetitions and pool size 2 by default, and writes metadata, raw observations and summaries under `artifacts/cpu_smoke/`.
 
-### Future bounded Modal pilot (prepared, not executed here)
+### Bounded Modal pilot (prepared; first authorized run completed separately)
 
-`experiments/modal_a10_pilot.py` defines one bounded remote Modal function and a local entry point. It is not invoked during local validation; no Modal authentication, image build, resource creation or remote call has been performed.
+`experiments/modal_a10_pilot.py` defines one bounded remote Modal function and a local entry point. Local tests never invoke it. A first authorized single invocation was run on 2027-01-01 using the bounded definition below; raw outputs were saved under ignored `artifacts/modal_pilot_runs/` and a private pilot report records the environment, validation, counts, results and cost. The command remains documented for future explicitly authorized runs and must not be run as part of local tests:
 
 ```bash
-# Future command after reviewing cost and authorization; do not run as part of local tests
+# Future command only after reviewing cost and explicit authorization
 uv sync --extra pilot
 modal run experiments/modal_a10_pilot.py
 ```
 
 Prepared remote definition:
 
-- **GPU/bounds:** one `A10` (single GPU), `max_containers=1`, `timeout=1800` seconds, `retries=0`.
+- **GPU/bounds:** one `A10` (single GPU), `max_containers=1`, `timeout=1800` seconds, `retries=0`. The function requires an `A10`-named GPU with capability `8.6` and native BF16 support; unexpected devices or unsupported precision fail clearly with no fallback.
 - **Environment:** `modal.Image.debian_slim(python_version="3.12")` with `torch==2.16.0` pinned to the local lockfile version and thread environment variables set to 1. The image does not include datasets, model weights or secrets.
-- **Source inclusion:** local `src/` copied to `/root/efficient-deep-learning/src` and `results/analytical/` copied to `/root/efficient-deep-learning/results/analytical`, with `PYTHONPATH` pointing at the remote `src`.
-- **Schedule:** default pilot config (9 comparisons, both reuse modes, 5 blocks, 20 groups per block, 10 repetitions, 20 warm-ups, pool 8) on BF16, both reuse modes, fixed pilot grid.
-- **Results:** the remote function writes to a unique `/tmp` run directory inside the container and returns metadata, raw observations and summaries to the caller; the local entry point saves them to a new unique `artifacts/modal_pilot_runs/` directory. No persistent volume or other infrastructure is provisioned.
+- **Source inclusion:** local `src/` copied to `/root/efficient-deep-learning/src` and only the public `results/analytical/primary_predictions.csv` copied to `/root/efficient-deep-learning/results/analytical/primary_predictions.csv`, with `PYTHONPATH` pointing at the remote `src`. Diagnostics and other analytical inputs are not copied into the pilot image.
+- **Preflight and schedule:** device gate, untimed float64 reconstruction check, untimed CUDA BF16 operator check with higher-precision rounded-operand references, then the default pilot config (9 comparisons, both reuse modes, 5 blocks, 20 groups per block, 10 repetitions, 20 warm-ups, pool 8) on BF16 with CUDA events only (no optional wall timing or profilers), all in the same remote function. On a check failure the function returns diagnostics and skips timing.
+- **Results:** the remote function validates the raw observations, writes to a unique `/tmp` run directory inside the container and returns metadata, raw observations and summaries to the caller; the local entry point saves them to a new unique `artifacts/modal_pilot_runs/` directory and records client elapsed time and remote function duration. No persistent volume or other infrastructure is provisioned.
 - **Not provided:** credentials, billing controls, profiling/traces, calibration, model loading or dataset access.
 
 A timeout is not a billing cap. Review current A10 pricing, workspace spending limits and authorization before running the future pilot.
 
 ### What remains unverified
 
-- The Modal image build and remote pinned PyTorch/CUDA environment have not been exercised locally; no remote service was contacted.
-- No CUDA device is available in local validation, so CUDA event timing, the genuine CUDA smoke test and actual GPU numerical tolerances are unverified; the CUDA test is skipped locally.
-- Actual A10 throughput, memory headroom, launch overheads, cache sensitivity between repeated and rotating weights, and whether rotating weights evict slots remain to be measured.
-- Actual CUDA kernel launch counts, hardware-counter traffic and profiler traces require a future run; the reported logical bytes and matrix-multiplication counts are modeled/scheduled quantities.
-- Framework allocator and CUDA workspace memory are excluded from the live-tensor budget; peak GPU memory must be measured on the target device.
+- The first authorized Modal pilot exercised the remote image build and pinned PyTorch/CUDA environment; other future revisions, devices and environments are not verified by that single run.
+- No CUDA device is available for local tests on the Mac, so the genuine CUDA pytest test remains skipped locally; CUDA event timing and BF16 tolerances were exercised only by the single remote pilot run.
+- Cache sensitivity between repeated and rotating weights is not established: rotating weights do not guarantee cold caches and no hardware counters or traces were collected. Observed differences between modes are small and their cause is unconfirmed.
+- Actual CUDA kernel launch counts, hardware-counter traffic and profiler traces require a future profiling run; the reported logical bytes and matrix-multiplication counts are modeled/scheduled quantities.
+- Framework allocator and CUDA workspace memory are excluded from the live-tensor budget; peak allocated/reserved memory is now recorded in pilot metadata, but peak headroom must be checked on each target run.
 - The benchmark uses independent synthetic weights and does not measure approximation quality, SVD factor quality or model-level latency; those are separate studies.
