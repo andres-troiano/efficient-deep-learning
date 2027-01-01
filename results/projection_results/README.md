@@ -85,7 +85,7 @@ All four `r=1600` cells are actual losses. Calibrated predicts loss in all four 
 
 ## H2: largest tested rank beating dense across the original six M values
 
-The original six `M` values are shown separately for development (excluded from fit/held-out metrics) and primary held-out rows. Values are the five measured median paired speedups at the five tested ranks. A positive speedup means `>1`; `1280–1536` is the adjacent tested-rank **bracket** containing a sign change, not an interpolated crossover. No exact crossing is estimated and modes are not pooled. All rows are monotone decreasing in speedup across the five tested ranks; no multiple sign-crossing intervals occur within the tested grid.
+The original six `M` values are shown separately for development (excluded from fit/held-out metrics) and primary held-out rows. Values are the five measured median paired speedups at the five tested ranks. The endpoint remains the original strict rule: a win means median paired speedup **>1**. A `1280–1536` bracket is the adjacent tested-rank interval containing a transition, not an interpolated crossover; for M=8 repeated the transition is from a gain at r=1280 to an exact tie at r=1536 (1.0000), not a strict sign reversal. No exact crossover is estimated and modes are not pooled. All rows are monotone decreasing in speedup across the five tested ranks; no multiple transition intervals occur within the tested grid.
 
 **Development rows (not scored):**
 
@@ -102,14 +102,14 @@ The original six `M` values are shown separately for development (excluded from 
 
 | Mode | M | r=512 | r=768 | r=1024 | r=1280 | r=1536 | Largest tested rank >1 | Crossing bracket(s) among tested ranks |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
-| Repeated | 8 | 2.378 | 1.742 | 1.421 | 1.186 | 1.000 | 1280 | 1280–1536 |
+| Repeated | 8 | 2.378 | 1.742 | 1.421 | 1.186 | 1.000 | 1280 | 1280–1536 (gain→tie at 1536) |
 | Repeated | 512 | 2.385 | 1.707 | 1.445 | 1.069 | 0.984 | 1280 | 1280–1536 |
 | Repeated | 2048 | 2.416 | 1.844 | 1.509 | 1.107 | 0.980 | 1280 | 1280–1536 |
 | Rotating | 8 | 2.336 | 1.740 | 1.424 | 1.189 | 1.003 | 1536 (all five tested ranks >1) | none: all tested ranks >1 |
 | Rotating | 512 | 2.387 | 1.711 | 1.448 | 1.073 | 0.985 | 1280 | 1280–1536 |
 | Rotating | 2048 | 2.402 | 1.839 | 1.507 | 1.104 | 0.981 | 1280 | 1280–1536 |
 
-H2 summary: the largest tested rank with measured speedup `>1` is **1280** for M=1, 128, 512, 2048 in both modes and for M=8 repeated (where r=1536 is an exact 1.000 tie), with a sign-change bracket 1280–1536; all five tested ranks beat dense for **M=1024** in both modes and **M=8 rotating** (largest tested rank 1536; if a crossing exists it lies beyond the tested grid and is not interpolated). All rows have at least one winning tested rank (no none-win row occurs); on this grid the largest winning tested rank varies only between 1280 and the top tested rank 1536. Full machine-readable rows: [`tables/h2_speedups.csv`](tables/h2_speedups.csv), [`tables/h2_summary.csv`](tables/h2_summary.csv). Diagnostic `r=1600` results are separate above and not merged into this table.
+H2 summary: **9 of 12 rows** have largest winning tested rank **1280** (M=1, 128, 512, 2048 in both modes and M=8 repeated, where r=1536 is an exact 1.0000 tie; this is a gain-to-tie transition, not a strict reversal), and **3 of 12 rows** have largest winning tested rank **1536** (all five tested ranks >1): development M=1024 repeated, development M=1024 rotating, and primary held-out M=8 rotating. The three extra r=1536 wins are all inside the existing ±2% near-tie band (margins of only +0.27%, +0.98% and +1.11% above 1; measured 1.0027, 1.0098, 1.0111), and their block ranges are 1.08%, 0.14% and 0.07% respectively; the M=8 repeated r=1536 tie has block range 1.48% with block medians straddling 1. If all five tested ranks win, the data do not locate a crossing: any crossover lies beyond the tested grid (not interpolated and not bracketed above 1536). All rows have at least one winning tested rank (no none-win row occurs); on this grid the largest winning tested rank varies only between 1280 and the top tested rank 1536, and the r=1536 margins are small relative to observed block variability. Full machine-readable rows: [`tables/h2_speedups.csv`](tables/h2_speedups.csv), [`tables/h2_summary.csv`](tables/h2_summary.csv). Diagnostic `r=1600` results are separate above and not merged into this table.
 
 ## Five-block medians, spread flags and near-ties
 

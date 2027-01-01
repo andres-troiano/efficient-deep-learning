@@ -1393,3 +1393,61 @@ def diff_scores_original_vs_corrected(
         "metric_differences": metric_differences,
         "metadata_differences": metadata_differences,
     }
+
+def padded_log_limits(
+    values: Sequence[float],
+    *,
+    include: Sequence[float] = (),
+    pad_fraction: float = 0.14,
+    min_log_pad: float = 0.07,
+) -> tuple[float, float]:
+    """Return padded positive log-scale limits for a figure row.
+
+    Only finite positive predictions/measurements and explicit reference values
+    (for example parity or speedup=1) contribute. Padding is applied
+    multiplicatively in log10 space so markers and reference lines stay inside
+    the plotted canvas.
+    """
+    finite_positive: list[float] = []
+    for value in list(values) + list(include):
+        if value is None:
+            continue
+        number = float(value)
+        if math.isfinite(number) and number > 0.0:
+            finite_positive.append(number)
+    if not finite_positive:
+        raise ValueError("padded_log_limits requires at least one finite positive value")
+    if pad_fraction < 0.0 or min_log_pad < 0.0:
+        raise ValueError("padding must be nonnegative")
+    log_low = math.log10(min(finite_positive))
+    log_high = math.log10(max(finite_positive))
+    span = max(log_high - log_low, 0.0)
+    pad = max(pad_fraction * span, min_log_pad)
+    return 10.0 ** (log_low - pad), 10.0 ** (log_high + pad)
+
+
+def log_tick_values(lo: float, hi: float, *, preferred: Sequence[float] = ()) -> list[float]:
+    """Return clean log-axis ticks inside [lo, hi].
+
+    Preferred values (such as 0.8, 1.0, 1.5, 2.0, 3.0 for speedup) are kept
+    when they fall inside the limits; otherwise 1-2-5 decade ticks are used.
+    """
+    if not (math.isfinite(lo) and math.isfinite(hi) and 0.0 < lo < hi):
+        raise ValueError("lo and hi must be finite positive with lo < hi")
+    if preferred:
+        chosen = [float(v) for v in preferred if lo <= float(v) <= hi]
+        if len(chosen) >= 2:
+            return sorted(set(chosen))
+    candidates: list[float] = []
+    start = math.floor(math.log10(lo)) - 1
+    end = math.ceil(math.log10(hi)) + 1
+    for exponent in range(start, end + 1):
+        for mantissa in (1.0, 2.0, 5.0):
+            value = mantissa * (10.0 ** exponent)
+            if lo <= value <= hi:
+                candidates.append(value)
+    values = sorted(set(candidates))
+    if len(values) < 2:
+        return [lo, hi]
+    return values
+

@@ -94,52 +94,62 @@ def _build_figure(cells: Sequence[Mapping[str, Any]], svg_path: Path, png_path: 
                 alpha=alpha,
                 zorder=3,
             )
-        ax_lat.plot([20, 900], [20, 900], color="0.35", linestyle="--", linewidth=1.0, zorder=1)
+        lat_values = [
+            float(cell["predicted_factored_calibrated_us"]) for cell in rows
+        ] + [float(cell["measured_factored_us"]) for cell in rows]
+        lat_lo, lat_hi = pr.padded_log_limits(lat_values)
+        ax_lat.plot([lat_lo, lat_hi], [lat_lo, lat_hi], color="0.35", linestyle="--", linewidth=1.0, zorder=1)
         ax_lat.set_xscale("log")
         ax_lat.set_yscale("log")
-        ax_lat.set_xlim(20, 900)
-        ax_lat.set_ylim(20, 900)
-        lat_ticks = [20, 50, 100, 200, 500, 800]
+        ax_lat.set_xlim(lat_lo, lat_hi)
+        ax_lat.set_ylim(lat_lo, lat_hi)
+        lat_ticks = pr.log_tick_values(lat_lo, lat_hi)
         ax_lat.set_xticks(lat_ticks)
         ax_lat.set_yticks(lat_ticks)
-        ax_lat.set_xticklabels([str(t) for t in lat_ticks])
-        ax_lat.set_yticklabels([str(t) for t in lat_ticks])
+        ax_lat.set_xticklabels([f"{t:g}" for t in lat_ticks])
+        ax_lat.set_yticklabels([f"{t:g}" for t in lat_ticks])
         ax_lat.minorticks_off()
         ax_lat.set_title(title, fontsize=10)
         ax_lat.grid(True, which="both", color="0.9", linewidth=0.5)
-        ax_lat.set_xlabel("Calibrated predicted factored latency (µs)", fontsize=9)
+        ax_lat.set_xlabel("Predicted factored latency (µs)", fontsize=9)
         if col == 0:
-            ax_lat.set_ylabel("Measured factored latency (µs, log)", fontsize=9)
+            ax_lat.set_ylabel("Measured factored latency (µs)", fontsize=9)
         ax_lat.text(
             0.97,
             0.06,
-            f"M = {', '.join(str(m) for m in m_values)} (marker size increases)\n"
-            "open = rotating, filled = repeated",
+            f"M = {', '.join(str(m) for m in m_values)} (size ↑)\n"
+            "open = rotating; filled = repeated",
             transform=ax_lat.transAxes,
             fontsize=7.5,
             va="bottom",
             ha="right",
             color="0.25",
         )
-        ax_spd.plot([0.80, 3.2], [0.80, 3.2], color="0.35", linestyle="--", linewidth=1.0, zorder=1)
+        speed_values = [
+            float(cell["predicted_speedup_calibrated"]) for cell in rows
+        ] + [float(cell["measured_speedup_median"]) for cell in rows]
+        speed_lo, speed_hi = pr.padded_log_limits(speed_values, include=(1.0,))
+        ax_spd.plot([speed_lo, speed_hi], [speed_lo, speed_hi], color="0.35", linestyle="--", linewidth=1.0, zorder=1)
         ax_spd.axhline(1.0, color="0.6", linestyle=":", linewidth=0.9, zorder=0)
         ax_spd.axvline(1.0, color="0.6", linestyle=":", linewidth=0.9, zorder=0)
         ax_spd.set_xscale("log")
         ax_spd.set_yscale("log")
-        ax_spd.set_xlim(0.80, 3.2)
-        ax_spd.set_ylim(0.80, 3.2)
-        spd_ticks = [0.8, 1.0, 1.5, 2.0, 3.0]
+        ax_spd.set_xlim(speed_lo, speed_hi)
+        ax_spd.set_ylim(speed_lo, speed_hi)
+        spd_ticks = pr.log_tick_values(
+            speed_lo, speed_hi, preferred=(0.8, 1.0, 1.5, 2.0, 3.0)
+        )
         ax_spd.set_xticks(spd_ticks)
         ax_spd.set_yticks(spd_ticks)
-        ax_spd.set_xticklabels(["0.8", "1.0", "1.5", "2.0", "3.0"])
-        ax_spd.set_yticklabels(["0.8", "1.0", "1.5", "2.0", "3.0"])
+        ax_spd.set_xticklabels([f"{t:g}" for t in spd_ticks])
+        ax_spd.set_yticklabels([f"{t:g}" for t in spd_ticks])
         ax_spd.minorticks_off()
         ax_spd.grid(True, which="both", color="0.9", linewidth=0.5)
-        ax_spd.set_xlabel("Calibrated predicted paired speedup (dense / factored)", fontsize=9)
+        ax_spd.set_xlabel("Predicted speedup (dense / factored)", fontsize=9)
         if col == 0:
-            ax_spd.set_ylabel("Measured median paired speedup (log)", fontsize=9)
+            ax_spd.set_ylabel("Measured median paired speedup", fontsize=9)
         note = (
-            "Development is not scored\n(held-out metrics excluded)"
+            "Development not scored\n(held-out metrics excluded)"
             if phase == "development"
             else "dashed: parity; dotted: speedup = 1"
         )
@@ -168,9 +178,9 @@ def _build_figure(cells: Sequence[Mapping[str, Any]], svg_path: Path, png_path: 
                bbox_to_anchor=(0.5, 0.075))
     fig.legend(handles=rank_handles, loc="lower center", ncol=6, fontsize=8, frameon=False,
                bbox_to_anchor=(0.5, 0.015),
-               title="Point color = rank (r=1600 appears only in diagnostic)")
+               title="Color = rank (r=1600 appears only in diagnostic)")
     fig.suptitle(
-        "Empirical projection study: calibrated effective Roofline predictions vs unprofiled A10 CUDA-event measurements",
+        "Calibrated effective Roofline predictions vs unprofiled A10 CUDA-event measurements",
         fontsize=11,
     )
     fig.text(

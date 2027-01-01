@@ -282,7 +282,7 @@ def test_public_offline_cli_builds_without_raw_run_or_private_files(tmp_path: Pa
     assert (results_dir / "tables" / "h2_summary.csv").is_file()
     assert (results_dir / "tables" / "classification_errors.csv").is_file()
     svg = results_dir / "figures" / "calibrated_predictions_vs_measured.svg"
-    assert svg.is_file() and "Empirical projection study" in svg.read_text(encoding="utf-8")
+    assert svg.is_file() and "Calibrated effective Roofline predictions" in svg.read_text(encoding="utf-8")
     assert (png_dir / "projection_calibrated_predictions.png").is_file()
     # Public inputs/tables/README do not contain private paths, run IDs or account details.
     forbidden = ["/Users/", "andrestroiano", "modal_calibration", "internal/", "20270101T", "ap-"]
@@ -295,3 +295,54 @@ def test_public_offline_cli_builds_without_raw_run_or_private_files(tmp_path: Pa
             text = path.read_text(encoding="utf-8")
             for token in forbidden:
                 assert token not in text, f"forbidden token {token!r} in {path}"
+
+
+def test_public_figure_log_limits_include_extreme_points_and_references() -> None:
+    cells = pr.load_cells(PUBLIC_DATA)
+    for phase in pr.PHASES:
+        rows = [cell for cell in cells if cell["phase"] == phase]
+        lat_values = [float(cell["predicted_factored_calibrated_us"]) for cell in rows] + [
+            float(cell["measured_factored_us"]) for cell in rows
+        ]
+        lo, hi = pr.padded_log_limits(lat_values)
+        assert lo < min(lat_values) * 0.9
+        assert hi > max(lat_values) * 1.1
+        assert all(lo < value < hi for value in lat_values)
+        ticks = pr.log_tick_values(lo, hi)
+        assert all(lo <= tick <= hi for tick in ticks)
+        speed_values = [float(cell["predicted_speedup_calibrated"]) for cell in rows] + [
+            float(cell["measured_speedup_median"]) for cell in rows
+        ]
+        slo, shi = pr.padded_log_limits(speed_values, include=(1.0,))
+        assert slo < min(speed_values + [1.0]) * 0.9
+        assert shi > max(speed_values + [1.0]) * 1.1
+        assert slo < 1.0 < shi
+        assert all(slo < value < shi for value in speed_values + [1.0])
+        speed_ticks = pr.log_tick_values(
+            slo, shi, preferred=(0.8, 1.0, 1.5, 2.0, 3.0)
+        )
+        assert all(slo <= tick <= shi for tick in speed_ticks)
+        assert 1.0 in speed_ticks
+    primary_rows = [cell for cell in cells if cell["phase"] == "primary_heldout"]
+    primary_lat = [float(cell["predicted_factored_calibrated_us"]) for cell in primary_rows] + [
+        float(cell["measured_factored_us"]) for cell in primary_rows
+    ]
+    _, primary_hi = pr.padded_log_limits(primary_lat)
+    assert primary_hi > 1216.56291531  # M=2048 repeated r=1536 prediction no longer clipped
+    assert max(primary_lat) > 1216.5 and max(primary_lat) < primary_hi
+    primary_speed = [float(cell["predicted_speedup_calibrated"]) for cell in primary_rows] + [
+        float(cell["measured_speedup_median"]) for cell in primary_rows
+    ]
+    _, primary_speed_hi = pr.padded_log_limits(primary_speed, include=(1.0,))
+    assert primary_speed_hi > max(primary_speed)
+    assert max(primary_speed) > 3.1
+
+
+def test_public_results_h2_clarification_prose() -> None:
+    text = (PUBLIC_ROOT / "README.md").read_text(encoding="utf-8")
+    assert "9 of 12 rows" in text
+    assert "3 of 12 rows" in text
+    assert "gain-to-tie" in text
+    assert "not a strict reversal" in text
+    assert "The three extra r=1536 wins are all inside the existing ±2% near-tie band" in text
+    assert "If all five tested ranks win, the data do not locate a crossing" in text
