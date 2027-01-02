@@ -1,0 +1,340 @@
+{
+  "capture_instruction": "Capture setup includes two side-stream warm-up iterations plus pure graph capture per main graph; temporary probe graphs were deleted before scoring; graphs/buffers were released between workloads.",
+  "capture_metadata": {
+    "A": {
+      "aa1024": {
+        "backend": "torch.cuda.CUDAGraph",
+        "batch_size": 1,
+        "capture_seconds": 0.8881702320000073,
+        "decode_steps": 63,
+        "final_cache_length": 191,
+        "generated_tokens": 64,
+        "initial_cache_length": 128,
+        "initial_kv_storage_bytes": 16777216,
+        "is_real_cuda_graph": true,
+        "prompt_length": 128,
+        "side_stream_warmup_ordered": true,
+        "total_capture_seconds": 2.4035447790000077,
+        "warmup_iterations": 2,
+        "warmup_seconds": 1.5002203739999942
+      },
+      "dense": {
+        "backend": "torch.cuda.CUDAGraph",
+        "batch_size": 1,
+        "capture_seconds": 0.8338044620000034,
+        "decode_steps": 63,
+        "final_cache_length": 191,
+        "generated_tokens": 64,
+        "initial_cache_length": 128,
+        "initial_kv_storage_bytes": 16777216,
+        "is_real_cuda_graph": true,
+        "prompt_length": 128,
+        "side_stream_warmup_ordered": true,
+        "total_capture_seconds": 2.246504207000001,
+        "warmup_iterations": 2,
+        "warmup_seconds": 1.3956941869999966
+      }
+    },
+    "B": {
+      "aa1024": {
+        "backend": "torch.cuda.CUDAGraph",
+        "batch_size": 1,
+        "capture_seconds": 0.050726173999976254,
+        "decode_steps": 3,
+        "final_cache_length": 131,
+        "generated_tokens": 4,
+        "initial_cache_length": 128,
+        "initial_kv_storage_bytes": 16777216,
+        "is_real_cuda_graph": true,
+        "prompt_length": 128,
+        "side_stream_warmup_ordered": true,
+        "total_capture_seconds": 0.19557806399998867,
+        "warmup_iterations": 2,
+        "warmup_seconds": 0.12452772000000323
+      },
+      "dense": {
+        "backend": "torch.cuda.CUDAGraph",
+        "batch_size": 1,
+        "capture_seconds": 0.047296138000007204,
+        "decode_steps": 3,
+        "final_cache_length": 131,
+        "generated_tokens": 4,
+        "initial_cache_length": 128,
+        "initial_kv_storage_bytes": 16777216,
+        "is_real_cuda_graph": true,
+        "prompt_length": 128,
+        "side_stream_warmup_ordered": true,
+        "total_capture_seconds": 0.17837978699998303,
+        "warmup_iterations": 2,
+        "warmup_seconds": 0.11417179600002214
+      }
+    },
+    "C": {
+      "aa1024": {
+        "backend": "torch.cuda.CUDAGraph",
+        "batch_size": 1,
+        "capture_seconds": 0.06529785700001867,
+        "decode_steps": 3,
+        "final_cache_length": 1027,
+        "generated_tokens": 4,
+        "initial_cache_length": 1024,
+        "initial_kv_storage_bytes": 134217728,
+        "is_real_cuda_graph": true,
+        "prompt_length": 1024,
+        "side_stream_warmup_ordered": true,
+        "total_capture_seconds": 0.2271419690000016,
+        "warmup_iterations": 2,
+        "warmup_seconds": 0.12465797100000486
+      },
+      "dense": {
+        "backend": "torch.cuda.CUDAGraph",
+        "batch_size": 1,
+        "capture_seconds": 0.06250781500000357,
+        "decode_steps": 3,
+        "final_cache_length": 1027,
+        "generated_tokens": 4,
+        "initial_cache_length": 1024,
+        "initial_kv_storage_bytes": 134217728,
+        "is_real_cuda_graph": true,
+        "prompt_length": 1024,
+        "side_stream_warmup_ordered": true,
+        "total_capture_seconds": 0.22340918499997997,
+        "warmup_iterations": 2,
+        "warmup_seconds": 0.12056207699998822
+      }
+    },
+    "D": {
+      "aa1024": {
+        "backend": "torch.cuda.CUDAGraph",
+        "batch_size": 1,
+        "capture_seconds": 0.9908534990000248,
+        "decode_steps": 63,
+        "final_cache_length": 1087,
+        "generated_tokens": 64,
+        "initial_cache_length": 1024,
+        "initial_kv_storage_bytes": 134217728,
+        "is_real_cuda_graph": true,
+        "prompt_length": 1024,
+        "side_stream_warmup_ordered": true,
+        "total_capture_seconds": 2.8127536729999747,
+        "warmup_iterations": 2,
+        "warmup_seconds": 1.7859440709999603
+      },
+      "dense": {
+        "backend": "torch.cuda.CUDAGraph",
+        "batch_size": 1,
+        "capture_seconds": 0.9253771009999809,
+        "decode_steps": 63,
+        "final_cache_length": 1087,
+        "generated_tokens": 64,
+        "initial_cache_length": 1024,
+        "initial_kv_storage_bytes": 134217728,
+        "is_real_cuda_graph": true,
+        "prompt_length": 1024,
+        "side_stream_warmup_ordered": true,
+        "total_capture_seconds": 2.636822368999958,
+        "warmup_iterations": 2,
+        "warmup_seconds": 1.6736899410000206
+      }
+    },
+    "E": {
+      "aa1024": {
+        "backend": "torch.cuda.CUDAGraph",
+        "batch_size": 8,
+        "capture_seconds": 1.0368757970000217,
+        "decode_steps": 63,
+        "final_cache_length": 191,
+        "generated_tokens": 64,
+        "initial_cache_length": 128,
+        "initial_kv_storage_bytes": 134217728,
+        "is_real_cuda_graph": true,
+        "prompt_length": 128,
+        "side_stream_warmup_ordered": true,
+        "total_capture_seconds": 2.9366359990000035,
+        "warmup_iterations": 2,
+        "warmup_seconds": 1.8737054449999846
+      },
+      "dense": {
+        "backend": "torch.cuda.CUDAGraph",
+        "batch_size": 8,
+        "capture_seconds": 0.9506330730000059,
+        "decode_steps": 63,
+        "final_cache_length": 191,
+        "generated_tokens": 64,
+        "initial_cache_length": 128,
+        "initial_kv_storage_bytes": 134217728,
+        "is_real_cuda_graph": true,
+        "prompt_length": 128,
+        "side_stream_warmup_ordered": true,
+        "total_capture_seconds": 2.713528853999975,
+        "warmup_iterations": 2,
+        "warmup_seconds": 1.7345602190000022
+      }
+    }
+  },
+  "launch_checks": {
+    "A": [
+      {
+        "graph_launch_event_count": 1,
+        "is_real_cuda_graph_handle": true,
+        "representation": "dense",
+        "status": "completed"
+      },
+      {
+        "graph_launch_event_count": 1,
+        "is_real_cuda_graph_handle": true,
+        "representation": "aa1024",
+        "status": "completed"
+      }
+    ],
+    "B": [
+      {
+        "graph_launch_event_count": 1,
+        "is_real_cuda_graph_handle": true,
+        "representation": "dense",
+        "status": "completed"
+      },
+      {
+        "graph_launch_event_count": 1,
+        "is_real_cuda_graph_handle": true,
+        "representation": "aa1024",
+        "status": "completed"
+      }
+    ],
+    "C": [
+      {
+        "graph_launch_event_count": 1,
+        "is_real_cuda_graph_handle": true,
+        "representation": "dense",
+        "status": "completed"
+      },
+      {
+        "graph_launch_event_count": 1,
+        "is_real_cuda_graph_handle": true,
+        "representation": "aa1024",
+        "status": "completed"
+      }
+    ],
+    "D": [
+      {
+        "graph_launch_event_count": 1,
+        "is_real_cuda_graph_handle": true,
+        "representation": "dense",
+        "status": "completed"
+      },
+      {
+        "graph_launch_event_count": 1,
+        "is_real_cuda_graph_handle": true,
+        "representation": "aa1024",
+        "status": "completed"
+      }
+    ],
+    "E": [
+      {
+        "graph_launch_event_count": 1,
+        "is_real_cuda_graph_handle": true,
+        "representation": "dense",
+        "status": "completed"
+      },
+      {
+        "graph_launch_event_count": 1,
+        "is_real_cuda_graph_handle": true,
+        "representation": "aa1024",
+        "status": "completed"
+      }
+    ]
+  },
+  "process_order": [
+    "A",
+    "B",
+    "C",
+    "E",
+    "D"
+  ],
+  "prompt_protocol": {
+    "batch8_prompt_sets": 5,
+    "context_capacity_max_position_embeddings": 2048,
+    "context_capacity_max_required_length": 1087,
+    "long_aligned_same_article_start": 5,
+    "long_all_distinct": true,
+    "long_fallback_distinct_article": 0,
+    "long_overlap_with_short_pool": 5,
+    "long_prompt_count": 5,
+    "long_prompt_length": 1024,
+    "padded": false,
+    "same_prompts_across_output_lengths": "A/B share short batch-1 prompts; C/D share long batch-1 prompts; E uses original batch-8 prompt sets.",
+    "short_prompt_length": 128,
+    "short_prompt_rows": 45
+  },
+  "retained_checks": {
+    "common_validation_checks_passed": 9,
+    "completed_workloads": 5,
+    "factor_checks_passed": 48,
+    "launch_check_valid": true,
+    "preflight_rows": 230,
+    "preflight_status_by_workload": {
+      "A": "passed",
+      "B": "passed",
+      "C": "passed",
+      "D": "passed",
+      "E": "passed"
+    },
+    "prompt_reference_matched": true
+  },
+  "rows": 500,
+  "scope": "Five workloads A-E varying output length, prompt length and batch; dense vs AA1024, eager vs explicit CUDA Graph replay.",
+  "warmup_iterations_per_cell_prompt_set": 2,
+  "warmup_rows": 200,
+  "workloads": {
+    "A": {
+      "batch_size": 1,
+      "context_required_length": 191,
+      "decode_steps": 63,
+      "final_cache_length": 191,
+      "generated_tokens": 64,
+      "output_tokens_per_request": 64,
+      "prompt_domain": "short_batch1",
+      "prompt_length": 128
+    },
+    "B": {
+      "batch_size": 1,
+      "context_required_length": 131,
+      "decode_steps": 3,
+      "final_cache_length": 131,
+      "generated_tokens": 4,
+      "output_tokens_per_request": 4,
+      "prompt_domain": "short_batch1",
+      "prompt_length": 128
+    },
+    "C": {
+      "batch_size": 1,
+      "context_required_length": 1027,
+      "decode_steps": 3,
+      "final_cache_length": 1027,
+      "generated_tokens": 4,
+      "output_tokens_per_request": 4,
+      "prompt_domain": "long_batch1",
+      "prompt_length": 1024
+    },
+    "D": {
+      "batch_size": 1,
+      "context_required_length": 1087,
+      "decode_steps": 63,
+      "final_cache_length": 1087,
+      "generated_tokens": 64,
+      "output_tokens_per_request": 64,
+      "prompt_domain": "long_batch1",
+      "prompt_length": 1024
+    },
+    "E": {
+      "batch_size": 8,
+      "context_required_length": 191,
+      "decode_steps": 63,
+      "final_cache_length": 191,
+      "generated_tokens": 64,
+      "output_tokens_per_request": 512,
+      "prompt_domain": "short_batch8",
+      "prompt_length": 128
+    }
+  }
+}

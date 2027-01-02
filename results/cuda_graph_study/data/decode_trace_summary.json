@@ -1,0 +1,298 @@
+{
+  "failures": [],
+  "history_protocol": {
+    "common_history_across_passes": true,
+    "forced_history_not_free_running": true,
+    "prefix_cache_length": 159,
+    "slice_length": 8,
+    "trace_activities": [
+      "CPU",
+      "CUDA"
+    ]
+  },
+  "hook_cost_rows": [
+    {
+      "hook_pass_minus_plain_seconds": 0.028916325999986725,
+      "hook_pass_over_plain_ratio": 1.3181782040614543,
+      "representation": "dense",
+      "unprofiled_plain_wall_seconds": 0.0908809140000102,
+      "unprofiled_with_module_ranges_wall_seconds": 0.11979723999999692
+    },
+    {
+      "hook_pass_minus_plain_seconds": 0.011121399000003862,
+      "hook_pass_over_plain_ratio": 1.0941055398115835,
+      "representation": "aa1024",
+      "unprofiled_plain_wall_seconds": 0.11818006699999728,
+      "unprofiled_with_module_ranges_wall_seconds": 0.12930146600000114
+    }
+  ],
+  "kernel_comparisons": [
+    {
+      "eager_graph_launch_event_count": 0,
+      "eager_kernel_events": 4080,
+      "kernel_name_multiset_equal": true,
+      "kernel_name_multiset_mismatch_count": 0,
+      "replay_graph_launch_event_count": 1,
+      "replay_kernel_events": 4080,
+      "representation": "dense"
+    },
+    {
+      "eager_graph_launch_event_count": 0,
+      "eager_kernel_events": 4208,
+      "kernel_name_multiset_equal": true,
+      "kernel_name_multiset_mismatch_count": 0,
+      "replay_graph_launch_event_count": 1,
+      "replay_kernel_events": 4208,
+      "representation": "aa1024"
+    }
+  ],
+  "no_causal_projection_onto_clean_timings": true,
+  "perturbation_rows": [
+    {
+      "cell_id": "dense_eager",
+      "profiled_over_unprofiled_wall_ratio": 1.6259828438783526,
+      "profiled_wall_seconds": 0.14777080700000056,
+      "representation": "dense",
+      "trace_kind": "plain_eager",
+      "unprofiled_wall_seconds": 0.0908809140000102
+    },
+    {
+      "cell_id": "dense_replay",
+      "profiled_over_unprofiled_wall_ratio": 1.0331468223652243,
+      "profiled_wall_seconds": 0.041656172000003266,
+      "representation": "dense",
+      "trace_kind": "plain_replay",
+      "unprofiled_wall_seconds": 0.0403197019999908
+    },
+    {
+      "cell_id": "aa1024_eager",
+      "profiled_over_unprofiled_wall_ratio": 1.313227178996261,
+      "profiled_wall_seconds": 0.15519727599999555,
+      "representation": "aa1024",
+      "trace_kind": "plain_eager",
+      "unprofiled_wall_seconds": 0.11818006699999728
+    },
+    {
+      "cell_id": "aa1024_replay",
+      "profiled_over_unprofiled_wall_ratio": 1.0389404361140984,
+      "profiled_wall_seconds": 0.0386591970000012,
+      "representation": "aa1024",
+      "trace_kind": "plain_replay",
+      "unprofiled_wall_seconds": 0.03721021500000177
+    }
+  ],
+  "schema_version": 1,
+  "scope": "Corrected forced-history eight-step decode traces; diagnostic timings are perturbed and never substituted for clean scored segment timing.",
+  "trace_evidence_valid_any": true,
+  "trace_status": "completed",
+  "traces": [
+    {
+      "cpu_runtime_graph_launch_event_count": 0,
+      "cpu_runtime_launch_kernel_event_count": 4080,
+      "family_duration_seconds": {
+        "attention": 0.0012051600000000686,
+        "cache": 0.003028340000000067,
+        "copy": 3.436999999996124e-05,
+        "other_compute": 0.005950202999999742,
+        "other_linear": 0.03191856200000004,
+        "unassigned": 0.00022541500000000994
+      },
+      "family_event_counts": {
+        "attention": 392,
+        "cache": 776,
+        "copy": 24,
+        "other_compute": 2344,
+        "other_linear": 520,
+        "unassigned": 48
+      },
+      "gpu_busy_seconds": 0.04236204999999984,
+      "gpu_copy_event_count": 24,
+      "gpu_kernel_event_count": 4080,
+      "gpu_memcpy_event_count": 16,
+      "gpu_memset_event_count": 8,
+      "graph_launch_event_count": 0,
+      "graph_launch_event_names": [],
+      "internal_gap_seconds": 0.10506100300000015,
+      "leading_seconds": 0.000360529,
+      "module_range_annotation_count": 0,
+      "representation": "dense",
+      "status": "completed",
+      "trace_key": "dense_plain_eager",
+      "trace_kind": "plain_eager",
+      "trailing_seconds": 5.8311000000016064e-05,
+      "window_seconds": 0.147841893
+    },
+    {
+      "cpu_runtime_graph_launch_event_count": 0,
+      "cpu_runtime_launch_kernel_event_count": 4080,
+      "family_duration_seconds": {
+        "attention": 0.0011641889999999143,
+        "cache": 0.0029720379999996394,
+        "copy": 3.379199999999537e-05,
+        "mlp_expansion_linear": 0.009550732000000034,
+        "other_compute": 0.005831261999999749,
+        "other_linear": 0.022307052000000105,
+        "unassigned": 0.00022086799999994258
+      },
+      "family_event_counts": {
+        "attention": 392,
+        "cache": 776,
+        "copy": 24,
+        "mlp_expansion_linear": 128,
+        "other_compute": 2344,
+        "other_linear": 392,
+        "unassigned": 48
+      },
+      "gpu_busy_seconds": 0.04207993299999933,
+      "gpu_copy_event_count": 24,
+      "gpu_kernel_event_count": 4080,
+      "gpu_memcpy_event_count": 16,
+      "gpu_memset_event_count": 8,
+      "graph_launch_event_count": 0,
+      "graph_launch_event_names": [],
+      "internal_gap_seconds": 0.11205267200000069,
+      "leading_seconds": 0.0003570520000000001,
+      "module_range_annotation_count": 128,
+      "representation": "dense",
+      "status": "completed",
+      "trace_key": "dense_module_range_eager",
+      "trace_kind": "module_range_eager",
+      "trailing_seconds": 2.2838999999978115e-05,
+      "window_seconds": 0.15451249599999997
+    },
+    {
+      "cpu_runtime_graph_launch_event_count": 1,
+      "cpu_runtime_launch_kernel_event_count": 0,
+      "family_duration_seconds": {
+        "copy": 3.0305000000002452e-05,
+        "unassigned": 0.04078322900000036
+      },
+      "family_event_counts": {
+        "copy": 24,
+        "unassigned": 4080
+      },
+      "gpu_busy_seconds": 0.04072924200000012,
+      "gpu_copy_event_count": 24,
+      "gpu_kernel_event_count": 4080,
+      "gpu_memcpy_event_count": 16,
+      "gpu_memset_event_count": 8,
+      "graph_launch_event_count": 1,
+      "graph_launch_event_names": [
+        "cudaGraphLaunch"
+      ],
+      "internal_gap_seconds": 0.000811816999999885,
+      "leading_seconds": 0.00013607600000000003,
+      "module_range_annotation_count": 0,
+      "representation": "dense",
+      "status": "completed",
+      "trace_key": "dense_plain_replay",
+      "trace_kind": "plain_replay",
+      "trailing_seconds": 4.319799999999668e-05,
+      "window_seconds": 0.041720333
+    },
+    {
+      "cpu_runtime_graph_launch_event_count": 0,
+      "cpu_runtime_launch_kernel_event_count": 4208,
+      "family_duration_seconds": {
+        "attention": 0.0011870649999999273,
+        "cache": 0.0029953479999999797,
+        "copy": 3.417700000001446e-05,
+        "other_compute": 0.0058505550000000385,
+        "other_linear": 0.028678994000000013,
+        "unassigned": 0.00022345200000005862
+      },
+      "family_event_counts": {
+        "attention": 392,
+        "cache": 776,
+        "copy": 24,
+        "other_compute": 2344,
+        "other_linear": 648,
+        "unassigned": 48
+      },
+      "gpu_busy_seconds": 0.03896959099999999,
+      "gpu_copy_event_count": 24,
+      "gpu_kernel_event_count": 4208,
+      "gpu_memcpy_event_count": 16,
+      "gpu_memset_event_count": 8,
+      "graph_launch_event_count": 0,
+      "graph_launch_event_names": [],
+      "internal_gap_seconds": 0.115722825,
+      "leading_seconds": 0.0005105709999999999,
+      "module_range_annotation_count": 0,
+      "representation": "aa1024",
+      "status": "completed",
+      "trace_key": "aa1024_plain_eager",
+      "trace_kind": "plain_eager",
+      "trailing_seconds": 4.385000000000582e-05,
+      "window_seconds": 0.155246837
+    },
+    {
+      "cpu_runtime_graph_launch_event_count": 0,
+      "cpu_runtime_launch_kernel_event_count": 4208,
+      "family_duration_seconds": {
+        "attention": 0.0011759879999999532,
+        "cache": 0.002970403000000029,
+        "copy": 3.401400000001422e-05,
+        "mlp_expansion_linear": 0.006343732999999969,
+        "other_compute": 0.0058026920000001075,
+        "other_linear": 0.022298524999999923,
+        "unassigned": 0.00022092499999999015
+      },
+      "family_event_counts": {
+        "attention": 392,
+        "cache": 776,
+        "copy": 24,
+        "mlp_expansion_linear": 256,
+        "other_compute": 2344,
+        "other_linear": 392,
+        "unassigned": 48
+      },
+      "gpu_busy_seconds": 0.03884627999999997,
+      "gpu_copy_event_count": 24,
+      "gpu_kernel_event_count": 4208,
+      "gpu_memcpy_event_count": 16,
+      "gpu_memset_event_count": 8,
+      "graph_launch_event_count": 0,
+      "graph_launch_event_names": [],
+      "internal_gap_seconds": 0.12670193700000001,
+      "leading_seconds": 0.000672991,
+      "module_range_annotation_count": 128,
+      "representation": "aa1024",
+      "status": "completed",
+      "trace_key": "aa1024_module_range_eager",
+      "trace_kind": "module_range_eager",
+      "trailing_seconds": 2.298399999999674e-05,
+      "window_seconds": 0.166244192
+    },
+    {
+      "cpu_runtime_graph_launch_event_count": 1,
+      "cpu_runtime_launch_kernel_event_count": 0,
+      "family_duration_seconds": {
+        "copy": 2.9403999999999087e-05,
+        "unassigned": 0.03747443599999992
+      },
+      "family_event_counts": {
+        "copy": 24,
+        "unassigned": 4208
+      },
+      "gpu_busy_seconds": 0.03741864900000004,
+      "gpu_copy_event_count": 24,
+      "gpu_kernel_event_count": 4208,
+      "gpu_memcpy_event_count": 16,
+      "gpu_memset_event_count": 8,
+      "graph_launch_event_count": 1,
+      "graph_launch_event_names": [
+        "cudaGraphLaunch"
+      ],
+      "internal_gap_seconds": 0.0008032039999999595,
+      "leading_seconds": 0.000445802,
+      "module_range_annotation_count": 0,
+      "representation": "aa1024",
+      "status": "completed",
+      "trace_key": "aa1024_plain_replay",
+      "trace_kind": "plain_replay",
+      "trailing_seconds": 4.564600000000064e-05,
+      "window_seconds": 0.038713301
+    }
+  ]
+}

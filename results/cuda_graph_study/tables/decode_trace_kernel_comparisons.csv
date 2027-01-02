@@ -1,0 +1,3 @@
+representation,eager_kernel_events,replay_kernel_events,kernel_name_multiset_equal,kernel_name_multiset_mismatch_count,eager_graph_launch_event_count,replay_graph_launch_event_count,eager_cpu_kernel_launches,replay_cpu_kernel_launches,eager_cpu_graph_launches,replay_cpu_graph_launches
+dense,4080,4080,true,0,0,1,4080,0,0,1
+aa1024,4208,4208,true,0,0,1,4208,0,0,1

@@ -1,0 +1,158 @@
+{
+  "description": "Companion study of eager versus explicit CUDA Graph decode replay for dense BF16 and activation-aware rank-1024 factorization on Pythia-1B across execution and workload changes.",
+  "device": {
+    "compute_capability": "8.6",
+    "device_memory_bytes": 23707451392,
+    "gpu": "NVIDIA A10",
+    "native_bfloat16": true,
+    "scope_note": "Single A10 device per study stage; timing intervals describe within-job block variation only."
+  },
+  "estimators": {
+    "bootstrap_within_scope": "5,000 resamples (seed 2027) of matched whole blocks jointly across cells within a timing scope; ratios recomputed from sums; 95% percentile intervals.",
+    "cross_workload_contrasts": "Workload block orders were not paired across workloads; contrast intervals resample whole blocks independently within each workload.",
+    "interaction_R": "R = (AA1024 replay / dense replay) / (AA1024 eager / dense eager), ratio of sums; <1 means replay benefits AA1024 relative to dense.",
+    "latency_ratio": "Variant time / dense time (or replay / eager); <1 means faster variant or replay.",
+    "percent_time_change": "100*(1/speedup - 1) = 100*(latency_ratio - 1); positive means slower, negative means faster.",
+    "samples_note": "Observations are repeated measurements over matched prompt sets/histories within a single job; they are not independent prompt-population samples or independent jobs.",
+    "speedup": "Dense time / variant time (or eager / replay within representation), ratio of summed times; >1 means faster."
+  },
+  "factorization": {
+    "alpha": 0.001,
+    "forward_map": "two BF16 linear maps with original bias after second factor and before unchanged GELU",
+    "method": "activation_aware_svd",
+    "rank": 1024,
+    "replaced_layers_aa1024": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15
+    ],
+    "replaced_layers_aa1536_partial": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7
+    ],
+    "replaced_module": "gpt_neox.layers.i.mlp.dense_h_to_4h",
+    "static_savings_note": "Static BF16 matrix bytes replaced; not deployment memory or allocator peak."
+  },
+  "precision": {
+    "attention_backend": "eager",
+    "cache_type": "DynamicCache",
+    "factor_construction": "float32",
+    "factors": "bfloat16",
+    "float32_matmul_precision": "highest",
+    "greedy_decoding": "on-device GPU argmax; no early stop; fresh cache per request",
+    "lm_head": "bfloat16",
+    "model_parameters": "bfloat16",
+    "tf32_matmul": false,
+    "torch_num_interop_threads": 1,
+    "torch_num_threads": 2,
+    "vocabulary_projection": "last_token_only_using_pretrained_head"
+  },
+  "public_data_policy": {
+    "bundled_content": "Allowlisted anonymized pairing keys, timing rows, capture setup summaries, compact audited trace summaries, predeclared predictions, historical public quality context and saved reference summaries.",
+    "excluded_content": "No raw prompts, article IDs, token IDs, text, model weights, logits, KV states, raw profiler traces, credentials, logs, archives or machine-specific paths are included."
+  },
+  "rate_card": {
+    "combined_usd_per_hour": 1.2126000000000001,
+    "cpu_cores_assumed": 2,
+    "cpu_usd_per_core_hour": 0.0473,
+    "gpu_only_usd_per_hour": 0.99,
+    "gpu_usd_per_hour": 0.99,
+    "memory_gib_assumed": 16,
+    "memory_usd_per_gib_hour": 0.008,
+    "note": "Public rate-card assumptions for normalized warm-compute estimates only; not invoices or measured charges."
+  },
+  "retained_checks": {
+    "decode_intervention": {
+      "factor_checks_passed": 48,
+      "preflight_rows": 26,
+      "preflight_status": "passed",
+      "prompt_reference_matched": true,
+      "trace_failures": 0,
+      "traces_recorded": 6,
+      "validation_checks_passed": 15
+    },
+    "eager_request": {
+      "diagnostic_cases": 64,
+      "diagnostic_comparisons": 448,
+      "diagnostic_fp32_rows": 52,
+      "factor_checks_passed": 48,
+      "validation_checks_passed": 28
+    },
+    "full_request": {
+      "factor_checks_passed": 96,
+      "preflight_rows": 69,
+      "preflight_status": "passed",
+      "prompt_reference_matched": true,
+      "validation_checks_passed": 18,
+      "warmup_rows": 60
+    },
+    "workload_map": {
+      "common_validation_checks_passed": 9,
+      "completed_workloads": 5,
+      "factor_checks_passed": 48,
+      "launch_check_valid": true,
+      "preflight_rows": 230,
+      "preflight_status_by_workload": {
+        "A": "passed",
+        "B": "passed",
+        "C": "passed",
+        "D": "passed",
+        "E": "passed"
+      },
+      "prompt_reference_matched": true
+    }
+  },
+  "schema_version": 1,
+  "scopes": {
+    "decode_intervention": "Forced-history eight-step cached decode segment on five matched histories, 10 randomized paired blocks x 4 cells = 200 rows; prefix cache 159, slice 8; staging and capture setup excluded from segment timing.",
+    "eager_request": "Matched eager full requests on validation prompts, batch 1 and 8, 128 prompt and 64 generated tokens; 5 randomized paired blocks x 5 request sets x 2 conditions x 2 batches = 100 rows.",
+    "full_request": "Fresh batch-1 greedy request, 128 prompt and 64 generated tokens (prefill/first token, post-prefill staging, 63 cached steps), 10 randomized paired blocks x 5 prompts x 6 cells = 300 rows.",
+    "workload_map": "Five workloads A-E varying output length, prompt length and batch; 5 randomized paired blocks x 5 prompt sets x 4 cells = 100 rows per workload, 500 total; workloads processed in order A, B, C, E, D."
+  },
+  "software": {
+    "datasets": "5.2.0",
+    "model_class": "GPTNeoXForCausalLM",
+    "python": "3.12.16",
+    "torch": "2.16.0+cu132",
+    "transformers": "5.27.1"
+  },
+  "title": "When CUDA Graphs Reverse the Ranking of Dense and Low-Rank Inference",
+  "upstreams": {
+    "dataset": {
+      "attribution": "WikiText-2 Raw by Salesforce; no corpus text, prompts or token IDs are bundled here.",
+      "config": "wikitext-2-raw-v1",
+      "license": "CC BY-SA 3.0 (upstream dataset)",
+      "name": "Salesforce/wikitext",
+      "revision": "b08601e04326c79dfdd32d625aee71d232d685c3"
+    },
+    "model": {
+      "attribution": "Pythia-1B by EleutherAI; model weights are not redistributed here.",
+      "declared_license": "Apache-2.0 (as declared by the upstream checkpoint)",
+      "name": "EleutherAI/pythia-1b",
+      "revision": "f73d7dcc545c8bd326d8559c8ef84ffe92fea6b2"
+    },
+    "tokenizer": {
+      "name": "EleutherAI/pythia-1b",
+      "revision": "f73d7dcc545c8bd326d8559c8ef84ffe92fea6b2"
+    }
+  }
+}

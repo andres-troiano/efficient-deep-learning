@@ -1,0 +1,7 @@
+trace_key,representation,trace_kind,status,window_ms,gpu_busy_ms,leading_ms,trailing_ms,internal_gap_ms,kernel_events,copy_events,memcpy_events,memset_events,cpu_kernel_launches,cpu_graph_launches,graph_launch_events,graph_launch_event_names,module_range_annotations
+dense_plain_eager,dense,plain_eager,completed,147.841893,42.36204999999984,0.360529,0.058311000000016065,105.06100300000016,4080,24,16,8,4080,0,0,,0
+dense_module_range_eager,dense,module_range_eager,completed,154.51249599999997,42.07993299999933,0.3570520000000001,0.022838999999978116,112.05267200000068,4080,24,16,8,4080,0,0,,128
+dense_plain_replay,dense,plain_replay,completed,41.720333,40.72924200000012,0.13607600000000003,0.043197999999996683,0.811816999999885,4080,24,16,8,0,1,1,cudaGraphLaunch,0
+aa1024_plain_eager,aa1024,plain_eager,completed,155.246837,38.969590999999994,0.5105709999999999,0.04385000000000582,115.722825,4208,24,16,8,4208,0,0,,0
+aa1024_module_range_eager,aa1024,module_range_eager,completed,166.24419200000003,38.84627999999997,0.672991,0.02298399999999674,126.70193700000002,4208,24,16,8,4208,0,0,,128
+aa1024_plain_replay,aa1024,plain_replay,completed,38.713301,37.41864900000004,0.44580200000000003,0.04564600000000064,0.8032039999999595,4208,24,16,8,0,1,1,cudaGraphLaunch,0

@@ -1,0 +1,84 @@
+{
+  "decode_intervention": {
+    "definition": "T = matched mean latency for the eight-step segment; R = (T_AA_replay / T_dense_replay) / (T_AA_eager / T_dense_eager).",
+    "interpretation_limit": "A change in R alone cannot identify CPU time saved; staging/setup are excluded from segment timing and reported separately.",
+    "prediction": "Predict R < 1 if removing repeated host submission benefits AA1024 disproportionately to dense.",
+    "prior_eager_request_context": {
+      "batch1_decode_percent_time_change": 6.679,
+      "batch1_decode_ratio_of_sums_speedup": 0.9374,
+      "note": "Prior eager request is a matched free-running request; the intervention measures only a forced eight-step segment and is not an end-to-end generation speedup."
+    },
+    "recorded_before_timing": true,
+    "separate_checks_required": [
+      "whether AA1024 beats dense under replay (T_AA_replay < T_dense_replay)",
+      "whether dense or AA1024 actually gets faster under replay (T_eager / T_replay > 1)"
+    ]
+  },
+  "eager_request": {
+    "expected_directions": {
+      "batch1_decode_phase": "regression expected to recur (speedup below 1; decode time per token longer than dense)",
+      "batch1_wall_request": "slower than dense expected",
+      "batch8_decode_phase_and_request": "decode/request slower than dense expected (prefill gain outweighed by cached decode)",
+      "batch8_prefill_phase": "faster than dense expected (speedup above 1)"
+    },
+    "forecast_residual_note": "Prior batch-1 decode forecast 1.0517 versus observed 0.9212 differs by about 13.47% of dense time; attribution to dispatch or kernels requires trace evidence, not projection or gap assumptions.",
+    "prior_values": {
+      "amdahl_phase_forecast_b1_decode": 1.0517,
+      "batch1_decode_phase_speedup": 0.9212,
+      "batch1_prefill_phase_speedup": 0.9287,
+      "batch1_wall_request_speedup": 0.9213,
+      "batch8_decode_phase_speedup": 0.9133,
+      "batch8_prefill_phase_speedup": 1.0886,
+      "batch8_wall_request_speedup": 0.9197,
+      "isolated_projection_speedup_b1_decode": 1.4609
+    },
+    "recorded_before_timing": true,
+    "scope": "Prior eager generation timing context; separate run, not pooled."
+  },
+  "full_request": {
+    "historical_quality_context_only": {
+      "aa1024": "failed quality constraint; held-out test PPL +44.69% from historical public summary",
+      "aa1536_layers0_7": "validation-selected exploratory candidate; validation +2.624% PPL (95% CI 2.415-2.828), held-out test +2.4672% (95% CI 2.3072-2.6221) from historical public summaries",
+      "note": "No new quality evaluation or selection; historical quality context only."
+    },
+    "practical_comparison_separate": "Whether partial AA1536 (blocks 0-7 only) meets the original 1.05x synchronized wall request-speedup target versus dense under the same replay path; no new selection or quality claim.",
+    "primary_prediction": "AA1024 has lower mean synchronized wall full-request latency than dense under CUDA Graph replay, with the opposite ordering under eager.",
+    "prior_eight_step_context": {
+      "note": "Prior fixed eight-step forced-history segment; full-request run tests whether reversal survives a complete greedy request with staging included.",
+      "segment_R_aa1024": 0.8585,
+      "segment_R_ci95": [
+        0.8569,
+        0.8603
+      ]
+    },
+    "recorded_before_timing": true
+  },
+  "note": "Original pre-timing prediction statements are preserved here separately from retrospective comparisons. Internal provenance labels are omitted; numerical statements are unchanged.",
+  "schema_version": 1,
+  "workload_map": {
+    "historical_quality_context_only": {
+      "aa1024": "failed the historical quality constraint (held-out test PPL +44.69%); diagnostic mechanism target only.",
+      "note": "No quality tuning, rank selection, quality re-evaluation or new quality claim."
+    },
+    "prediction_check_definitions": {
+      "A_recurrence": "Point signs: AA1024/dense wall latency ratio >1 eager and <1 replay at A; intervals reported separately.",
+      "A_vs_B_short_output": "Absolute replay advantage (ms) = |mean dense_replay wall - mean AA1024_replay wall|; supported if A > B.",
+      "C_vs_A_prefill_fraction": "Point comparison: dense_eager_replay_speedup(C) < dense_eager_replay_speedup(A); prefill fraction = mean(first_token_availability_seconds / wall_request_seconds)."
+    },
+    "predictions": {
+      "A_recurrence": "The AA1024 eager loss and replay win recur at A: AA1024 has higher mean synchronized wall request latency than dense under eager and lower mean latency than dense under explicit CUDA Graph replay.",
+      "A_vs_B_short_output": "Shortening the output from A (64) to B (4) reduces the absolute AA1024 replay advantage in milliseconds as fewer cached steps can repay its prefill cost.",
+      "C_vs_A_prefill_fraction": "The dense eager-to-replay full-request speedup is smaller at C than A because prefill remains eager; the actual prefill fraction is measured.",
+      "exploratory_interactions": "Batch and long-prompt interactions are exploratory; no crossover sign or linear per-token model is assumed as a measured result."
+    },
+    "prior_full_request_context": {
+      "anchor_workload": "A=(1,128,64) is a fresh run separate from the full-request comparison and is not pooled with it.",
+      "full_request_R_ci95": [
+        0.8551,
+        0.8645
+      ],
+      "full_request_observed_R_aa1024": 0.8597
+    },
+    "recorded_before_timing": true
+  }
+}

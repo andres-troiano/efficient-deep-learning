@@ -1,0 +1,205 @@
+{
+  "all_checks_passed": true,
+  "bootstrap": {
+    "cross_workload_unit": "independent matched-whole-block resampling within each workload",
+    "interval": "95% percentile",
+    "resamples": 5000,
+    "seed": 2027,
+    "within_scope_unit": "matched whole blocks jointly across cells"
+  },
+  "checks": {
+    "boundary_validation": {
+      "max_abs_phase_residual_ms": 5.789657064880771e-05,
+      "max_abs_reconciliation_identity_gap_ms": 0.0,
+      "max_abs_stored_minus_recomputed_phase_residual_ms": 3.722133728273255e-09,
+      "max_abs_wall_minus_event_ms": 0.6725114610000027,
+      "passed": true,
+      "rows": 14,
+      "units": "all *_ms boundary values in milliseconds"
+    },
+    "capture_setup": {
+      "note": "Capture setup is kept separate from recurring request timing; side-stream warm-up iterations are identified per scope.",
+      "passed": true
+    },
+    "decode_segment_coverage": {
+      "blocks": 10,
+      "final_cache_length": 167,
+      "histories": 5,
+      "matched_observations_per_cell": 50,
+      "passed": true,
+      "prefix_cache_length": 159,
+      "rows": 200,
+      "slice_length": 8
+    },
+    "decode_segment_vs_saved": {
+      "abs_tolerance": 1e-08,
+      "comparisons": 305,
+      "failures": [],
+      "label": "decode segment analysis vs saved retained analysis",
+      "max_abs_diff": 0.0,
+      "max_rel_diff": 0.0,
+      "passed": true,
+      "rel_tolerance": 1e-11,
+      "rows": 321
+    },
+    "decode_trace_checks": {
+      "eager_graph_launch_events_total": 0,
+      "kernel_mismatch_count_total": 0,
+      "kernel_name_multisets_equal_all": true,
+      "passed": true,
+      "reference_vs_saved": {
+        "comparisons": 44,
+        "failures": [],
+        "label": "recomputed corrected trace checks vs saved retained trace summary",
+        "max_abs_diff": 0.0,
+        "max_rel_diff": 0.0,
+        "passed": true,
+        "rows": 6
+      },
+      "replay_graph_launch_events_total": 2,
+      "traces": 6
+    },
+    "eager_request_coverage": {
+      "batches": [
+        1,
+        8
+      ],
+      "blocks": 5,
+      "matched_observations_per_condition_batch": 25,
+      "passed": true,
+      "request_sets_per_block": 5,
+      "rows": 100
+    },
+    "eager_request_vs_saved": {
+      "abs_tolerance": 1e-08,
+      "comparisons": 240,
+      "failures": [],
+      "label": "eager request effects vs saved retained analysis",
+      "max_abs_diff": 0.0,
+      "max_rel_diff": 0.0,
+      "passed": true,
+      "rel_tolerance": 1e-11,
+      "rows": 256
+    },
+    "full_request_coverage": {
+      "blocks": 10,
+      "cells": [
+        "dense_eager",
+        "dense_replay",
+        "aa1024_eager",
+        "aa1024_replay",
+        "aa1536_layers0_7_eager",
+        "aa1536_layers0_7_replay"
+      ],
+      "matched_observations_per_cell": 50,
+      "passed": true,
+      "prompts": 5,
+      "rows": 300
+    },
+    "full_request_vs_saved": {
+      "abs_tolerance": 1e-08,
+      "comparisons": 657,
+      "failures": [],
+      "label": "full request analysis vs saved retained analysis",
+      "max_abs_diff": 0.0,
+      "max_rel_diff": 0.0,
+      "passed": true,
+      "rel_tolerance": 1e-11,
+      "rows": 690
+    },
+    "practical_partial_comparison": {
+      "note": "Quality-qualified partial candidate saved 16 MiB but did not reach 1.05x under replay.",
+      "passed": true,
+      "replay_speedup": 1.0013143989566406,
+      "replay_speedup_ci95": [
+        0.9998902690520677,
+        1.002531521925314
+      ],
+      "static_bf16_savings_mib": 16.0,
+      "target_speedup": 1.05
+    },
+    "predeclared_predictions": {
+      "checks": {
+        "decode_intervention_predeclared": true,
+        "eager_request_predeclared": true,
+        "full_request_predeclared": true,
+        "workload_map_predeclared": true
+      },
+      "passed": true
+    },
+    "quality_context": {
+      "conditions": [
+        "activation_aware_svd_r1024",
+        "activation_aware_svd_r1536_layers0_7",
+        "dense"
+      ],
+      "note": "Historical public quality summaries copied from the low-rank study; no new quality evaluation.",
+      "passed": true
+    },
+    "warm_compute_costs": {
+      "combined_rate_usd_per_hour": 1.2126000000000001,
+      "failures": [],
+      "formula": "sum synchronized wall request seconds / 3600 * rate / (generated tokens / 1,000,000)",
+      "gpu_only_rate_usd_per_hour": 0.99,
+      "note": "Excludes capture, warm-up, preflight, setup, idle time, credits and service overhead; model-based warm compute estimate, not an invoice.",
+      "passed": true,
+      "rows": 26,
+      "tokens_rule": "B*G generated tokens per batch request; counts every scored request row"
+    },
+    "workload_map_coverage": {
+      "blocks": 5,
+      "matched_observations_per_cell": 25,
+      "passed": true,
+      "process_order": [
+        "A",
+        "B",
+        "C",
+        "E",
+        "D"
+      ],
+      "prompt_sets": 5,
+      "rows": 500,
+      "rows_per_workload": {
+        "A": 100,
+        "B": 100,
+        "C": 100,
+        "D": 100,
+        "E": 100
+      },
+      "workloads": [
+        "A",
+        "B",
+        "C",
+        "D",
+        "E"
+      ]
+    },
+    "workload_map_vs_saved": {
+      "abs_tolerance": 1e-08,
+      "comparisons": 3227,
+      "failures": [],
+      "label": "workload map analysis vs saved retained analysis",
+      "max_abs_diff": 0.0,
+      "max_rel_diff": 0.0,
+      "passed": true,
+      "rel_tolerance": 1e-11,
+      "rows": 3752
+    }
+  },
+  "public_input_sha256": {
+    "decode_segment_rows.csv": "3c64ba53faaab778b6982134eef0e63a78e0d6357ae7b9846ef6ef12f4a7930d",
+    "decode_setup.json": "79a86793abed21f003a9dbd127917e0a68d554964d86d240a0f8eb36f381d5d4",
+    "decode_trace_summary.json": "e9f58da1efd821670fed191eecc63cf3dfd3873d09cca22e99cd61983aea0336",
+    "eager_request_rows.csv": "26ab33145d1c9ee9e15b3fbe7ea8acb5a2bc6541510e21bae710d9bccd2b9e5f",
+    "eager_request_setup.json": "6132e2783861f445de59e1ccd9a663379e6bd31d5d3fcb9ed11d962af0ff5631",
+    "full_request_rows.csv": "d70c643642b8bc8cd271c28408e0adc2bc3684280cbbeca8b8b6d051ce6eacc4",
+    "full_request_setup.json": "8deec81eeb8236664ace463c8652f17ba3724d4b14435f5e5117211780008408",
+    "predeclared_predictions.json": "df9f2303a8665f2c46006ae4e6b134f5db009e1dbcacac0499729732e3620853",
+    "quality_context.json": "7022e5440af790efac91d9e1874ff543fcd922f0c5c281c6ac24bfcfb0af83b7",
+    "saved_reference_values.json": "1c14491c5144a9f4a054a2f7e566c643994efc5845c8e60d1399f27050d21a72",
+    "study_provenance.json": "877414500045d8357a40ea79b231346eeea0e38f79a30911b6507bdae81d1bae",
+    "workload_map_rows.csv": "1efa46015dfeadaa14d34a549136ce8d37867fd893d9ab24166212eb2fc70df5",
+    "workload_map_setup.json": "6122ef240c77256f8b959550fc4683f746f7f3783dc92c5606e5fefe8873d45e"
+  },
+  "reference_checks_passed": true
+}

@@ -1,0 +1,27 @@
+{
+  "batches": [
+    1,
+    8
+  ],
+  "blocks": 5,
+  "conditions": [
+    "dense",
+    "activation_aware_svd_r1024"
+  ],
+  "decode_steps": 63,
+  "generated_tokens": 64,
+  "prompt_reference_matched": true,
+  "prompt_tokens": 128,
+  "request_sets_per_block": 5,
+  "retained_checks": {
+    "diagnostic_cases": 64,
+    "diagnostic_comparisons": 448,
+    "diagnostic_fp32_rows": 52,
+    "factor_checks_passed": 48,
+    "validation_checks_passed": 28
+  },
+  "rows": 100,
+  "scope": "Matched eager full requests on validation prompts, batch 1 and 8, 128 prompt tokens and 64 greedy outputs.",
+  "trace_note": "Uncorrected trace-gap and module-attribution fields from this scope are not included or used; corrected intervention traces are in decode_trace_summary.json.",
+  "warmup_rows": 8
+}

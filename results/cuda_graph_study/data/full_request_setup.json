@@ -1,0 +1,143 @@
+{
+  "blocks": 10,
+  "capture_instruction": "Capture setup includes side-stream warm-up iterations plus pure graph capture; temporary probe graphs were deleted before scoring.",
+  "capture_metadata": {
+    "aa1024": {
+      "backend": "torch.cuda.CUDAGraph",
+      "capture_seconds": 0.8627995649999889,
+      "decode_steps": 63,
+      "final_cache_length": 191,
+      "initial_cache_length": 128,
+      "initial_kv_storage_bytes": 16777216,
+      "is_real_cuda_graph": true,
+      "layer_count": 16,
+      "side_stream_warmup_ordered": true,
+      "total_capture_seconds": 2.355178398999996,
+      "warmup_iterations": 2,
+      "warmup_seconds": 1.4781731789999952
+    },
+    "aa1536_layers0_7": {
+      "backend": "torch.cuda.CUDAGraph",
+      "capture_seconds": 0.8594648799999902,
+      "decode_steps": 63,
+      "final_cache_length": 191,
+      "initial_cache_length": 128,
+      "initial_kv_storage_bytes": 16777216,
+      "is_real_cuda_graph": true,
+      "layer_count": 16,
+      "side_stream_warmup_ordered": true,
+      "total_capture_seconds": 2.296591168000006,
+      "warmup_iterations": 2,
+      "warmup_seconds": 1.4229152250000112
+    },
+    "dense": {
+      "backend": "torch.cuda.CUDAGraph",
+      "capture_seconds": 0.8055994200000001,
+      "decode_steps": 63,
+      "final_cache_length": 191,
+      "initial_cache_length": 128,
+      "initial_kv_storage_bytes": 16777216,
+      "is_real_cuda_graph": true,
+      "layer_count": 16,
+      "side_stream_warmup_ordered": true,
+      "total_capture_seconds": 2.180505629999999,
+      "warmup_iterations": 2,
+      "warmup_seconds": 1.3611295339999998
+    }
+  },
+  "cells": [
+    "dense_eager",
+    "dense_replay",
+    "aa1024_eager",
+    "aa1024_replay",
+    "aa1536_layers0_7_eager",
+    "aa1536_layers0_7_replay"
+  ],
+  "decode_steps": 63,
+  "generated_tokens": 64,
+  "launch_check": {
+    "checks": [
+      {
+        "copy_event_count": 225,
+        "graph_launch_event_count": 1,
+        "is_real_cuda_graph_handle": true,
+        "kernel_event_count": 32656,
+        "representation": "dense",
+        "status": "completed"
+      },
+      {
+        "copy_event_count": 225,
+        "graph_launch_event_count": 1,
+        "is_real_cuda_graph_handle": true,
+        "kernel_event_count": 33696,
+        "representation": "aa1024",
+        "status": "completed"
+      },
+      {
+        "copy_event_count": 225,
+        "graph_launch_event_count": 1,
+        "is_real_cuda_graph_handle": true,
+        "kernel_event_count": 33168,
+        "representation": "aa1536_layers0_7",
+        "status": "completed"
+      }
+    ],
+    "status": "completed"
+  },
+  "prompt_tokens": 128,
+  "prompts": 5,
+  "retained_checks": {
+    "factor_checks_passed": 96,
+    "preflight_rows": 69,
+    "preflight_status": "passed",
+    "prompt_reference_matched": true,
+    "validation_checks_passed": 18,
+    "warmup_rows": 60
+  },
+  "rows": 300,
+  "scope": "Fresh full batch-1 greedy request, 128 prompt and 64 generated tokens: prefill/first token, post-prefill staging and 63 cached steps.",
+  "storage_audit": {
+    "aa1024": {
+      "measured_factor_bf16_bytes": 335544320,
+      "replaced_layers": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15
+      ],
+      "static_bf16_savings_mib": 192.0
+    },
+    "aa1536_layers0_7": {
+      "measured_factor_bf16_bytes": 251658240,
+      "replaced_layers": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7
+      ],
+      "static_bf16_savings_mib": 16.0
+    },
+    "dense": {
+      "measured_factor_bf16_bytes": 0,
+      "replaced_layers": [],
+      "static_bf16_savings_mib": 0.0
+    }
+  },
+  "warmup_rows": 60
+}

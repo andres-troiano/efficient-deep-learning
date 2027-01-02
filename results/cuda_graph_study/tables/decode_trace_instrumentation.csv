@@ -1,0 +1,7 @@
+record_type,representation,cell_id,trace_kind,profiled_wall_ms,unprofiled_wall_ms,profiled_over_unprofiled_ratio,unprofiled_with_module_ranges_wall_ms,hook_pass_minus_plain_ms,hook_pass_over_plain_ratio
+perturbation,dense,dense_eager,plain_eager,147.77080700000056,90.8809140000102,1.6259828438783526,,,
+perturbation,dense,dense_replay,plain_replay,41.65617200000327,40.3197019999908,1.0331468223652243,,,
+perturbation,aa1024,aa1024_eager,plain_eager,155.19727599999555,118.18006699999728,1.313227178996261,,,
+perturbation,aa1024,aa1024_replay,plain_replay,38.6591970000012,37.21021500000177,1.0389404361140984,,,
+hook_cost,dense,,module_range_eager_separate_unprofiled_pass,,90.8809140000102,,119.79723999999692,28.916325999986725,1.3181782040614543
+hook_cost,aa1024,,module_range_eager_separate_unprofiled_pass,,118.18006699999728,,129.30146600000114,11.121399000003862,1.0941055398115835

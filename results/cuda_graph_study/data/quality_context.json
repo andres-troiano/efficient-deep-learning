@@ -1,0 +1,60 @@
+{
+  "conditions": {
+    "activation_aware_svd_r1024": {
+      "label": "Activation-aware SVD r=1024 (all 16 layers)",
+      "method": "activation_aware_svd",
+      "rank": "1024",
+      "replaced_layer_count": "16",
+      "selected_on_validation": "false",
+      "static_bf16_savings_mib": "192.0",
+      "test_percent_ppl_change_vs_dense": "44.68944171630293",
+      "test_percent_ppl_ci95_high": "47.207174017301874",
+      "test_percent_ppl_ci95_low": "42.07818135011626",
+      "test_perplexity": "18.18127818849343",
+      "wall_speedup_batch1": "0.9213134581929251",
+      "wall_speedup_batch1_ci95_high": "0.9410883731355659",
+      "wall_speedup_batch1_ci95_low": "0.8970882191296835",
+      "wall_speedup_batch8": "0.9196685406918567",
+      "wall_speedup_batch8_ci95_high": "0.9317059034542732",
+      "wall_speedup_batch8_ci95_low": "0.9078108257853861"
+    },
+    "activation_aware_svd_r1536_layers0_7": {
+      "label": "Activation-aware SVD r=1536 (layers 0-7 only)",
+      "method": "activation_aware_svd",
+      "rank": "1536",
+      "replaced_layer_count": "8",
+      "selected_on_validation": "true",
+      "static_bf16_savings_mib": "16.0",
+      "test_percent_ppl_change_vs_dense": "2.467239243451978",
+      "test_percent_ppl_ci95_high": "2.622079696040419",
+      "test_percent_ppl_ci95_low": "2.30717519728067",
+      "test_perplexity": "12.875752092159734",
+      "wall_speedup_batch1": "0.9741765459867274",
+      "wall_speedup_batch1_ci95_high": "0.9868345494083471",
+      "wall_speedup_batch1_ci95_low": "0.9617638518487422",
+      "wall_speedup_batch8": "0.9574641841549161",
+      "wall_speedup_batch8_ci95_high": "0.9769151919542537",
+      "wall_speedup_batch8_ci95_low": "0.9390299699086622"
+    },
+    "dense": {
+      "label": "Dense BF16",
+      "method": "dense",
+      "rank": "",
+      "replaced_layer_count": "0",
+      "selected_on_validation": "false",
+      "static_bf16_savings_mib": "0.0",
+      "test_percent_ppl_change_vs_dense": "0.0",
+      "test_percent_ppl_ci95_high": "0.0",
+      "test_percent_ppl_ci95_low": "0.0",
+      "test_perplexity": "12.565725579439324",
+      "wall_speedup_batch1": "1.0",
+      "wall_speedup_batch1_ci95_high": "1.0",
+      "wall_speedup_batch1_ci95_low": "1.0",
+      "wall_speedup_batch8": "1.0",
+      "wall_speedup_batch8_ci95_high": "1.0",
+      "wall_speedup_batch8_ci95_low": "1.0"
+    }
+  },
+  "note": "Historical public quality summaries copied from the existing low-rank study; no new quality evaluation, tuning or selection.",
+  "source_table": "../low_rank_study/tables/condition_release_table.csv"
+}

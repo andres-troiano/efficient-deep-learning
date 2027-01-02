@@ -1,0 +1,49 @@
+{
+  "blocks": 10,
+  "capture_metadata": {
+    "aa1024": {
+      "backend": "torch.cuda.CUDAGraph",
+      "capture_seconds": 0.4609366219999984,
+      "final_cache_length_after_capture": 167,
+      "initial_cache_length": 159,
+      "initial_kv_storage_bytes": 20840448,
+      "is_real_cuda_graph": true,
+      "side_stream_warmup_ordered": true,
+      "warmup_iterations": 3
+    },
+    "dense": {
+      "backend": "torch.cuda.CUDAGraph",
+      "capture_seconds": 0.4414717269999997,
+      "final_cache_length_after_capture": 167,
+      "initial_cache_length": 159,
+      "initial_kv_storage_bytes": 20840448,
+      "is_real_cuda_graph": true,
+      "side_stream_warmup_ordered": true,
+      "warmup_iterations": 3
+    }
+  },
+  "capture_warmup_iterations": 3,
+  "fixed_slice_prefix_length": 159,
+  "fixed_slice_tokens": 8,
+  "histories": 5,
+  "retained_checks": {
+    "factor_checks_passed": 48,
+    "preflight_rows": 26,
+    "preflight_status": "passed",
+    "prompt_reference_matched": true,
+    "trace_failures": 0,
+    "traces_recorded": 6,
+    "validation_checks_passed": 15
+  },
+  "rows": 200,
+  "scope": "Matched forced-history eight-step cached decode segment on five histories; staging and setup are outside segment timing.",
+  "setup_costs": {
+    "aa1024_prefix_snapshots_seconds": 0.07541183600000068,
+    "capture_total_seconds": 0.9024083489999981,
+    "correctness_preflight_seconds": 3.234460066000004,
+    "dense_prefix_snapshots_seconds": 0.0746155040000005,
+    "prefix_snapshots_total_seconds": 0.15003175300000038
+  },
+  "warmup_iterations_per_cell_history": 2,
+  "warmup_rows": 40
+}
