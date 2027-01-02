@@ -930,7 +930,7 @@ def write_json(path: Path, payload: Mapping[str, object]) -> Path:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("x", encoding="utf-8") as handle:
-        json.dump(payload, handle, indent=2, allow_nan=False)
+        json.dump(payload, handle, indent=2, allow_nan=False, default=str)
         handle.write("\n")
     return path
 

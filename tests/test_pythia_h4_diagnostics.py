@@ -2,13 +2,20 @@
 
 from __future__ import annotations
 
+import importlib.util
+import json
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from efficient_deep_learning import benchmark_results as results
 from efficient_deep_learning import pythia_cached_decoding as cd
 from efficient_deep_learning import pythia_full_model as fm
 from efficient_deep_learning import pythia_h4_diagnostics as h4d
+from efficient_deep_learning import pythia_h4_timing as h4
+from efficient_deep_learning import pythia_validation_sensitivity as sv
 
 
 def _case_row(
@@ -432,3 +439,195 @@ def test_dtype_preserving_promotion_keeps_original_fp32_buffers() -> None:
     assert model.weight.dtype == torch.bfloat16
     assert model.rope_inv_freq.dtype == torch.float32
     assert cd.dtype_map_matches(model, original) is True
+
+def test_mixed_dtype_factor_roundtrip_preserves_fp32_buffers_factors_and_outputs() -> None:
+    torch = pytest.importorskip("torch")
+
+    class _TinyFactorModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.mlp = torch.nn.Module()
+            self.mlp.dense_h_to_4h = torch.nn.Linear(4, 6, bias=True)
+            self.register_buffer(
+                "inv_freq", torch.linspace(0.1, 1.2, 6, dtype=torch.float32)
+            )
+            self.register_buffer(
+                "original_inv_freq", torch.linspace(0.1, 1.2, 6, dtype=torch.float32)
+            )
+            self.register_buffer(
+                "bf16_scale", torch.ones(2, dtype=torch.bfloat16)
+            )
+
+        def forward(self, x):
+            out = self.mlp.dense_h_to_4h(x).float()
+            return out * self.inv_freq.view(1, 1, -1)
+
+    torch.manual_seed(5)
+    model = _TinyFactorModel().to(dtype=torch.bfloat16)
+    model.eval()
+    for parameter in model.parameters():
+        parameter.requires_grad_(False)
+    # Restore the two buffers that are not parameters to their original FP32 / BF16 dtypes.
+    model.inv_freq = torch.linspace(0.1, 1.2, 6, dtype=torch.float32)
+    model.original_inv_freq = model.inv_freq.clone()
+    model.bf16_scale = torch.ones(2, dtype=torch.bfloat16)
+    fixed_input = torch.tensor(
+        [[[0.5, -0.25, 0.75, 0.125], [0.2, 0.4, -0.3, 0.6]]],
+        dtype=torch.bfloat16,
+    )
+    with torch.inference_mode():
+        dense_baseline = model(fixed_input).clone()
+
+    original_module = model.mlp.dense_h_to_4h
+    weight_a = torch.randn(2, 4, dtype=torch.bfloat16).contiguous()
+    weight_b = torch.randn(6, 2, dtype=torch.bfloat16).contiguous()
+    target_infos = [
+        {
+            "layer_index": 0,
+            "module": original_module,
+            "module_name": "mlp.dense_h_to_4h",
+        }
+    ]
+    install_info = sv.install_subset_variant(
+        model,
+        target_infos,
+        {0: (weight_a, weight_b)},
+        replaced_layers=(0,),
+        method="truncated_svd",
+        rank=2,
+        condition_id="factor_test",
+        require_bfloat16=True,
+    )
+    try:
+        factored = model.mlp.dense_h_to_4h
+        assert fm.is_factored_linear(factored)
+        assert factored.bias is original_module.bias
+        with torch.inference_mode():
+            factored_baseline = model(fixed_input).clone()
+        initial_map = cd.record_floating_dtypes(model)
+        initial_audit = cd.floating_dtype_audit(model)
+        assert initial_map["buffer:inv_freq"] == torch.float32
+        assert initial_map["buffer:original_inv_freq"] == torch.float32
+        assert initial_map["buffer:bf16_scale"] == torch.bfloat16
+        assert initial_map["buffer:mlp.dense_h_to_4h.weight_a"] == torch.bfloat16
+        assert initial_map["buffer:mlp.dense_h_to_4h.weight_b"] == torch.bfloat16
+        assert initial_map["param:mlp.dense_h_to_4h.bias"] == torch.bfloat16
+        assert initial_audit["floating_tensor_counts"] == {
+            "torch.bfloat16": 4,
+            "torch.float32": 2,
+        }
+        promotion = cd.promote_bf16_tensors_to_float32(model, initial_map)
+        assert promotion["audit"]["all_floating_float32"] is True
+        assert promotion["audit"]["bf16_floating_tensor_count"] == 0
+        assert model.inv_freq.dtype == torch.float32
+        assert model.original_inv_freq.dtype == torch.float32
+        assert factored.weight_a.dtype == torch.float32
+        assert factored.weight_b.dtype == torch.float32
+        assert factored.bias.dtype == torch.float32
+        assert model.bf16_scale.dtype == torch.float32
+        with torch.inference_mode():
+            fp32_output = model(torch.tensor(fixed_input.tolist(), dtype=torch.float32))
+        assert fp32_output.dtype == torch.float32 and bool(torch.isfinite(fp32_output).all())
+        restoration = cd.restore_floating_dtypes_from_map(model, initial_map)
+        assert restoration["audit"]["floating_tensor_counts"] == {
+            "torch.bfloat16": 4,
+            "torch.float32": 2,
+        }
+        assert cd.dtype_map_matches(model, initial_map) is True
+        assert model.inv_freq.dtype == torch.float32
+        assert model.original_inv_freq.dtype == torch.float32
+        assert model.bf16_scale.dtype == torch.bfloat16
+        assert factored.weight_a.dtype == torch.bfloat16
+        assert factored.weight_b.dtype == torch.bfloat16
+        assert factored.bias.dtype == torch.bfloat16
+        with torch.inference_mode():
+            restored_output = model(fixed_input).clone()
+        assert torch.equal(restored_output, factored_baseline)
+    finally:
+        restore_info = sv.restore_subset_variant(model, target_infos, install_info)
+        assert restore_info["factored_module_count_after_restore"] == 0
+    with torch.inference_mode():
+        dense_after_restore = model(fixed_input).clone()
+    assert torch.equal(dense_after_restore, dense_baseline)
+    dense_map = cd.record_floating_dtypes(model)
+    assert dense_map["param:mlp.dense_h_to_4h.bias"] == torch.bfloat16
+    assert dense_map["buffer:inv_freq"] == torch.float32
+    assert dense_map["buffer:original_inv_freq"] == torch.float32
+    assert dense_map["buffer:bf16_scale"] == torch.bfloat16
+
+
+def test_json_dtype_metadata_serialization_and_exception_archive_recovery(
+    tmp_path: Path,
+) -> None:
+    torch = pytest.importorskip("torch")
+    payload = {
+        "status": "diagnostic_only",
+        "nested": {
+            "dtype": torch.bfloat16,
+            "dtypes": [torch.float32, torch.bfloat16],
+        },
+    }
+    success_path = tmp_path / "success.json"
+    h4.write_json_overwrite(success_path, payload)
+    loaded_success = json.loads(success_path.read_text(encoding="utf-8"))
+    assert loaded_success["nested"]["dtype"] == "torch.bfloat16"
+    assert loaded_success["nested"]["dtypes"] == ["torch.float32", "torch.bfloat16"]
+    diagnostics_path = tmp_path / "diagnostic.json"
+    h4d._write_json(diagnostics_path, payload)
+    loaded_diag = json.loads(diagnostics_path.read_text(encoding="utf-8"))
+    assert loaded_diag["nested"]["dtype"] == "torch.bfloat16"
+
+    run_dir = tmp_path / "exception_run"
+    run_dir.mkdir()
+    failure_payload = {
+        "status": "pilot_failed",
+        "diagnostics": {
+            "error": "simulated technical failure with dtype metadata",
+            "dtype": torch.float32,
+            "dtypes": [torch.bfloat16, torch.float32],
+        },
+        "metadata": {"run_id": "synthetic", "dtype": torch.bfloat16},
+    }
+    # Exception-path failure diagnostics write with torch.dtype metadata.
+    results.write_json(run_dir / "failure_diagnostics.json", failure_payload)
+    h4d._write_csv(
+        run_dir / "diagnostic_fp32_cases.csv",
+        [
+            "condition_id",
+            "row_level",
+            "relative_frobenius_error",
+            "fp32_screen_passed",
+        ],
+        [
+            {
+                "condition_id": "dense",
+                "row_level": "aggregate",
+                "relative_frobenius_error": 1.0e-6,
+                "fp32_screen_passed": True,
+            }
+        ],
+    )
+    modal_module = pytest.importorskip("modal")
+    modal_script = Path(__file__).resolve().parents[1] / "experiments" / "modal_a10_pythia_h4_timing.py"
+    spec = importlib.util.spec_from_file_location(
+        "modal_a10_pythia_h4_timing_exception_test", modal_script
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    archive = module._archive_run_dir(run_dir)
+    raw = __import__("base64").b64decode(archive["archive_b64"])
+    import hashlib
+
+    assert hashlib.sha256(raw).hexdigest() == archive["archive_sha256"]
+    destination = tmp_path / "recovered_exception_archive"
+    extracted = module._extract_archive_bytes(raw, destination)
+    assert extracted["extracted_file_count"] == 2
+    recovered = json.loads(
+        (destination / "failure_diagnostics.json").read_text(encoding="utf-8")
+    )
+    assert recovered["diagnostics"]["dtype"] == "torch.float32"
+    assert recovered["diagnostics"]["dtypes"] == ["torch.bfloat16", "torch.float32"]
+    assert recovered["metadata"]["dtype"] == "torch.bfloat16"
+    assert "diagnostic_fp32_cases.csv" in extracted["member_names"]

@@ -59,7 +59,10 @@ def _write_csv(path: Path, fieldnames: Sequence[str], rows: Sequence[Mapping[str
 
 def _write_json(path: Path, payload: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    path.write_text(
+        json.dumps(payload, indent=2, sort_keys=True, default=str) + "\n",
+        encoding="utf-8",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -2658,6 +2661,115 @@ def evaluate_variant_decision(
     }
 
 
+def run_dense_roundtrip_precheck(
+    *,
+    model: Any,
+    baseline_logits: Any,
+    fixed_input_ids: Any,
+    fixed_attention_mask: Any,
+    output_dir: Path | str,
+    torch: Any,
+) -> dict[str, Any]:
+    """Early real-model check: BF16 dense -> FP32 -> original dtype map, exact baseline logits."""
+    output_path = Path(output_dir)
+    initial_map = cd.record_floating_dtypes(model)
+    initial_audit = cd.floating_dtype_audit(model)
+    fp32_buffer_keys = [
+        key for key, dtype in initial_map.items() if dtype == torch.float32
+    ]
+    result: dict[str, Any] = {
+        "created_utc": _now_utc(),
+        "passed": False,
+        "initial_floating_tensor_counts": initial_audit.get(
+            "floating_tensor_counts"
+        ),
+        "initial_floating_dtype_map": cd.dtype_map_as_strings(initial_map),
+        "original_fp32_buffer_count": len(fp32_buffer_keys),
+        "original_fp32_buffer_keys": fp32_buffer_keys,
+        "promoted_all_floating_float32": False,
+        "promoted_bf16_floating_count": None,
+        "fp32_logits_dtype": None,
+        "fp32_logits_finite": False,
+        "restored_dtype_map_exact": False,
+        "restored_floating_tensor_counts": None,
+        "restored_exact_equal_supplied_bf16_baseline": False,
+        "restored_max_abs_vs_supplied_bf16_baseline": None,
+        "error": None,
+    }
+    raised: BaseException | None = None
+    try:
+        with torch.inference_mode():
+            baseline_recomputed = fm.call_lm_forward(
+                model, fixed_input_ids, fixed_attention_mask
+            )
+        result["bf16_baseline_matches_supplied_reference_before"] = bool(
+            torch.equal(baseline_recomputed, baseline_logits)
+        )
+        result["bf16_baseline_max_abs_vs_supplied_reference_before"] = float(
+            (baseline_recomputed.float() - baseline_logits.float()).abs().max().item()
+        )
+        promotion = cd.promote_bf16_tensors_to_float32(model, initial_map)
+        audit_fp32 = promotion["audit"]
+        result["promoted_all_floating_float32"] = bool(
+            audit_fp32.get("all_floating_float32")
+        )
+        result["promoted_bf16_floating_count"] = int(
+            audit_fp32.get("bf16_floating_tensor_count", -1)
+        )
+        cd.enforce_no_bf16_floating_tensors(model, "dense FP32 roundtrip precheck")
+        with torch.inference_mode():
+            fp32_logits = fm.call_lm_forward(
+                model, fixed_input_ids, fixed_attention_mask
+            )
+        result["fp32_logits_dtype"] = str(fp32_logits.dtype)
+        result["fp32_logits_finite"] = bool(torch.isfinite(fp32_logits).all().item())
+    except BaseException as exc:  # pragma: no cover - defensive preservation
+        raised = exc
+        result["error"] = f"{type(exc).__name__}({exc})"
+    finally:
+        # Always restore the original dtype map; original FP32 buffers must stay FP32.
+        restore_error = None
+        try:
+            restore_promotion = cd.restore_floating_dtypes_from_map(model, initial_map)
+            audit_restored = restore_promotion["audit"]
+            result["restored_floating_tensor_counts"] = audit_restored.get(
+                "floating_tensor_counts"
+            )
+            result["restored_dtype_map_exact"] = bool(
+                cd.dtype_map_matches(model, initial_map)
+            )
+            with torch.inference_mode():
+                restored_logits = fm.call_lm_forward(
+                    model, fixed_input_ids, fixed_attention_mask
+                )
+            diff = restored_logits.float() - baseline_logits.float()
+            result["restored_max_abs_vs_supplied_bf16_baseline"] = float(
+                diff.abs().max().item()
+            )
+            result["restored_exact_equal_supplied_bf16_baseline"] = bool(
+                torch.equal(restored_logits, baseline_logits)
+            )
+        except BaseException as exc:  # pragma: no cover - defensive preservation
+            restore_error = f"{type(exc).__name__}({exc})"
+            result["restore_error"] = restore_error
+        result["passed"] = bool(
+            result["promoted_all_floating_float32"]
+            and result["promoted_bf16_floating_count"] == 0
+            and result["fp32_logits_dtype"] == "torch.float32"
+            and result["fp32_logits_finite"]
+            and result["restored_dtype_map_exact"]
+            and result["restored_exact_equal_supplied_bf16_baseline"]
+            and result["original_fp32_buffer_count"] >= 0
+            and raised is None
+            and restore_error is None
+        )
+    output_path.mkdir(parents=True, exist_ok=True)
+    _write_json(
+        output_path / "diagnostic_dense_roundtrip_precheck.json", result
+    )
+    return result
+
+
 def run_cached_decoding_diagnostics(
     *,
     model: Any,
@@ -2741,6 +2853,10 @@ def run_cached_decoding_diagnostics(
         None,
     )
     max_len = int(prompt_histories["max_history_length"])
+    dense_roundtrip_precheck: dict[str, Any] = {
+        "passed": None,
+        "status": "not_run",
+    }
 
     def flush(current_status: str | None = None, stop: str | None = None) -> None:
         _write_csv(run_path / "diagnostic_cases.csv", DIAGNOSTIC_CASES_FIELDS, cases)
@@ -2803,6 +2919,7 @@ def run_cached_decoding_diagnostics(
                     "floating_tensor_counts"
                 ),
                 "initial_floating_dtype_map_size": len(initial_dtype_map),
+                "dense_roundtrip_precheck": dense_roundtrip_precheck,
                 "decision_rule_version": getattr(config, "recovery_decision_rule_version", None),
                 "failures": failures,
                 "fp32_selected_cases": fp32_selected_cases,
@@ -3092,6 +3209,39 @@ def run_cached_decoding_diagnostics(
             )
 
     try:
+        # ---------------- Early real dense FP32 round-trip precheck ----------------
+        if (
+            baseline_logits is not None
+            and fixed_input_ids is not None
+            and fixed_attention_mask is not None
+        ):
+            dense_roundtrip_precheck = run_dense_roundtrip_precheck(
+                model=model,
+                baseline_logits=baseline_logits,
+                fixed_input_ids=fixed_input_ids,
+                fixed_attention_mask=fixed_attention_mask,
+                output_dir=run_path,
+                torch=torch,
+            )
+        else:
+            dense_roundtrip_precheck = {
+                "passed": True,
+                "status": "skipped_no_fixed_slice_baseline_supplied",
+            }
+        if not bool(dense_roundtrip_precheck.get("passed")):
+            failures.append(
+                {
+                    "reason": "dense_fp32_roundtrip_precheck_failed",
+                    "details": dense_roundtrip_precheck,
+                }
+            )
+            flush(
+                "structural_failure",
+                f"dense FP32 round-trip precheck failed: {dense_roundtrip_precheck}",
+            )
+            raise _DiagnosticStructuralStop(
+                f"dense FP32 round-trip precheck failed: {dense_roundtrip_precheck}"
+            )
         # ---------------- BF16 diagnostic grid ----------------
         for spec in specs:
             cid = str(spec["condition_id"])
@@ -4124,6 +4274,7 @@ def run_cached_decoding_diagnostics(
                                         ],
                                     }
                                 )
+                        flush()
                 # Restore BF16 and verify exact output and dtype audit.
                 restore_promotion = cd.restore_floating_dtypes_from_map(
                     model, condition_dtype_map
@@ -4336,6 +4487,7 @@ def run_cached_decoding_diagnostics(
             "forward_repr": cache_interface.forward_repr,
         },
         "native_model_forward": native_info,
+        "dense_roundtrip_precheck": dense_roundtrip_precheck,
         "initial_floating_dtype_audit": initial_dtype_audit,
         "initial_floating_dtype_map": cd.dtype_map_as_strings(initial_dtype_map),
         "fp32_selected_cases": fp32_selected_cases,

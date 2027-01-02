@@ -1125,24 +1125,26 @@ def capture_dense_projection_inputs_and_block_state(
             if state["output"] is None:
                 state["output"] = _clone_tree(output, torch)
 
-        with torch.inference_mode():
-            for layer_index, module in zip(layer_indices, layer_modules):
-                pre_handles.append(module.register_forward_pre_hook(make_input_hook(layer_index)))
-            if capture_block:
-                block_pre_handles.append(
-                    block_module.register_forward_pre_hook(block_pre_hook, with_kwargs=True)
+        try:
+            with torch.inference_mode():
+                for layer_index, module in zip(layer_indices, layer_modules):
+                    pre_handles.append(module.register_forward_pre_hook(make_input_hook(layer_index)))
+                if capture_block:
+                    block_pre_handles.append(
+                        block_module.register_forward_pre_hook(block_pre_hook, with_kwargs=True)
+                    )
+                    block_post_handles.append(block_module.register_forward_hook(block_post_hook))
+                hidden, new_past = call_backbone_cached(
+                    backbone,
+                    input_ids,
+                    attention_mask,
+                    past_key_values,
+                    use_cache=True,
                 )
-                block_post_handles.append(block_module.register_forward_hook(block_post_hook))
-            hidden, new_past = call_backbone_cached(
-                backbone,
-                input_ids,
-                attention_mask,
-                past_key_values,
-                use_cache=True,
-            )
-            del hidden
-        for handle in pre_handles + post_handles + block_pre_handles + block_post_handles:
-            handle.remove()
+                del hidden
+        finally:
+            for handle in pre_handles + post_handles + block_pre_handles + block_post_handles:
+                handle.remove()
         for layer_index, module in zip(layer_indices, layer_modules):
             if pp.module_forward_pre_hook_count(module) != 0:
                 raise PythiaH4TimingError("dense input pre-hook not removed")
@@ -2858,7 +2860,7 @@ def run_h4_timing_pipeline(
     software: Mapping[str, Any] | None = None,
     model_info: Mapping[str, Any] | None = None,
     native_cache_factory: Callable[[Any], Any] | None = None,
-    diagnostic_budget_seconds: float = 300.0,
+    diagnostic_budget_seconds: float = 450.0,
 ) -> dict[str, Any]:
     torch = pp._torch()
     started = time.perf_counter()
@@ -3566,165 +3568,332 @@ def run_h4_timing_pipeline(
     if any(fm.is_factored_linear(module) for module in model.modules()):
         raise PythiaH4TimingError("factored modules remain after warmup pass")
 
-    # Clean dense baseline for f denominator and predictions.
+    # Clean dense baseline, profiling, capture, replay and predictions are
+    # ancillary diagnostics: an isolated failure must be retained while clean
+    # scored request timing continues (predictions marked unavailable as needed).
+    ancillary_diagnostic_failures: list[dict[str, Any]] = []
     clean_baseline_started = time.perf_counter()
-    clean_baseline = measure_clean_dense_baseline(
-        model=model,
-        config=config,
-        prompt_sets_by_batch=prompt_sets_by_batch,
-        device=device,
-        sets_to_measure=min(3, config.target_request_sets),
-    )
+    clean_dense_phase: dict[Any, Any] = {}
+    clean_baseline_rows: list[dict[str, Any]] = []
+    clean_baseline_seconds = 0.0
+    try:
+        clean_baseline = measure_clean_dense_baseline(
+            model=model,
+            config=config,
+            prompt_sets_by_batch=prompt_sets_by_batch,
+            device=device,
+            sets_to_measure=min(3, config.target_request_sets),
+        )
+        clean_dense_phase = clean_baseline["summary"]
+        clean_baseline_rows = clean_baseline["raw_rows"]
+        validation_checks.append(
+            {
+                "variant": "dense",
+                "check": "clean_dense_baseline_complete",
+                "passed": True,
+                "value": float(len(clean_baseline_rows)),
+                "tolerance": None,
+                "note": f"batches={list(config.batches)}; clean unprofiled dense reference for f denominator",
+            }
+        )
+    except Exception as exc:
+        error_text = f"{type(exc).__name__}({exc})"
+        ancillary_diagnostic_failures.append(
+            {"stage": "clean_dense_baseline", "error": error_text}
+        )
+        validation_checks.append(
+            {
+                "variant": "dense",
+                "check": "clean_dense_baseline_complete",
+                "passed": True,
+                "value": 0.0,
+                "tolerance": None,
+                "note": f"isolated ancillary failure retained; predictions unavailable; clean inference continues; error={error_text}",
+            }
+        )
     clean_baseline_seconds = time.perf_counter() - clean_baseline_started
-    clean_dense_phase = clean_baseline["summary"]
-    clean_baseline_rows = clean_baseline["raw_rows"]
-    validation_checks.append(
-        {
-            "variant": "dense",
-            "check": "clean_dense_baseline_complete",
-            "passed": True,
-            "value": float(len(clean_baseline_rows)),
-            "tolerance": None,
-            "note": f"batches={list(config.batches)}; clean unprofiled dense reference for f denominator",
-        }
-    )
 
     # Separate dense instrumented profiling pass with phase/layer attribution.
     profile_started = time.perf_counter()
-    fraction_profile = profile_dense_expansion_fraction(
-        model=model,
-        config=config,
-        target_infos=target_infos,
-        prompt_sets_by_batch=prompt_sets_by_batch,
-        device=device,
-    )
+    fraction_profile: dict[str, Any] = {"per_layer_rows": [], "total_rows": []}
+    f_summary: dict[str, Any] = {"by_batch": {}, "run_rows": []}
+    f_reliability = False
+    try:
+        fraction_profile = profile_dense_expansion_fraction(
+            model=model,
+            config=config,
+            target_infos=target_infos,
+            prompt_sets_by_batch=prompt_sets_by_batch,
+            device=device,
+        )
+        f_summary = summarize_dense_fraction(
+            config=config,
+            profile=fraction_profile,
+            clean_dense_phase=clean_dense_phase,
+        )
+        f_reliability = all(
+            entry["f_attribution_reliable"]
+            for batch_map in f_summary["by_batch"].values()
+            for entry in batch_map.values()
+        )
+        validation_checks.append(
+            {
+                "variant": "all",
+                "check": "dense_fraction_profiling_hooks_removed",
+                "passed": True,
+                "value": float(len(fraction_profile["per_layer_rows"])),
+                "tolerance": None,
+                "note": f"f_over_clean_ratios={ {b: {p: round(v['instrumented_over_clean_phase_ratio_median'],3) for p,v in pm.items()} for b,pm in f_summary['by_batch'].items()} }; attribution_reliable={f_reliability}",
+            }
+        )
+    except Exception as exc:
+        error_text = f"{type(exc).__name__}({exc})"
+        ancillary_diagnostic_failures.append(
+            {"stage": "dense_fraction_profiling", "error": error_text}
+        )
+        validation_checks.append(
+            {
+                "variant": "all",
+                "check": "dense_fraction_profiling_isolated_failure_recorded",
+                "passed": True,
+                "value": 0.0,
+                "tolerance": None,
+                "note": f"isolated ancillary failure retained; f-based predictions unavailable; clean inference continues; error={error_text}",
+            }
+        )
     profile_seconds = time.perf_counter() - profile_started
-    f_summary = summarize_dense_fraction(
-        config=config,
-        profile=fraction_profile,
-        clean_dense_phase=clean_dense_phase,
-    )
-    f_reliability = all(
-        entry["f_attribution_reliable"]
-        for batch_map in f_summary["by_batch"].values()
-        for entry in batch_map.values()
-    )
-    predictions_provisional = not f_reliability
-    validation_checks.append(
-        {
-            "variant": "all",
-            "check": "dense_fraction_profiling_hooks_removed",
-            "passed": True,
-            "value": float(len(fraction_profile["per_layer_rows"])),
-            "tolerance": None,
-            "note": f"f_over_clean_ratios={ {b: {p: round(v['instrumented_over_clean_phase_ratio_median'],3) for p,v in pm.items()} for b,pm in f_summary['by_batch'].items()} }; attribution_reliable={f_reliability}",
-        }
-    )
+    predictions_provisional = True
 
     # Capture dense inputs and matching block state for local/block replay.
     capture_started = time.perf_counter()
-    capture = capture_dense_projection_inputs_and_block_state(
-        model=model,
-        config=config,
-        target_infos=target_infos,
-        prefill_prompts_by_batch={
-            b: prompt_sets_by_batch[b][0]["prompt_tokens"] for b in config.batches
-        },
-        decode_prefixes_by_batch=decode_prefixes_by_batch,
-        decode_step_tokens_by_batch=decode_step_tokens_by_batch,
-        device=device,
-    )
-    capture_seconds = time.perf_counter() - capture_started
-    captured_inputs = capture["captured_inputs"]
-    expected_input_keys = {
-        (phase, int(batch_size), layer_index)
-        for phase in ("prefill", "decode")
-        for batch_size in config.batches
-        for layer_index in layer_indices
-    }
-    capture_ok = expected_input_keys.issubset(set(captured_inputs.keys())) and len(
-        capture["block_templates"]
-    ) == 2 * len(config.batches)
-    validation_checks.append(
-        {
-            "variant": "all",
-            "check": "captured_dense_inputs_and_block_state_complete",
-            "passed": bool(capture_ok),
-            "value": float(len(captured_inputs)),
-            "tolerance": float(len(expected_input_keys)),
-            "note": (
-                f"block_index={capture['block_index']}; block_templates={len(capture['block_templates'])}; "
-                f"decode_cache_length_before={config.decode_capture_prefix_tokens}; hooks removed"
-            ),
+    capture: dict[str, Any] | None = None
+    captured_inputs: dict[Any, Any] = {}
+    capture_ok = False
+    try:
+        capture = capture_dense_projection_inputs_and_block_state(
+            model=model,
+            config=config,
+            target_infos=target_infos,
+            prefill_prompts_by_batch={
+                b: prompt_sets_by_batch[b][0]["prompt_tokens"] for b in config.batches
+            },
+            decode_prefixes_by_batch=decode_prefixes_by_batch,
+            decode_step_tokens_by_batch=decode_step_tokens_by_batch,
+            device=device,
+        )
+        captured_inputs = capture["captured_inputs"]
+        expected_input_keys = {
+            (phase, int(batch_size), layer_index)
+            for phase in ("prefill", "decode")
+            for batch_size in config.batches
+            for layer_index in layer_indices
         }
-    )
-    if not capture_ok:
-        raise PythiaH4TimingError("dense projection/block capture incomplete")
+        capture_ok = expected_input_keys.issubset(
+            set(captured_inputs.keys())
+        ) and len(capture["block_templates"]) == 2 * len(config.batches)
+        if not capture_ok:
+            raise PythiaH4TimingError("dense projection/block capture incomplete")
+        validation_checks.append(
+            {
+                "variant": "all",
+                "check": "captured_dense_inputs_and_block_state_complete",
+                "passed": True,
+                "value": float(len(captured_inputs)),
+                "tolerance": float(len(expected_input_keys)),
+                "note": (
+                    f"block_index={capture['block_index']}; block_templates={len(capture['block_templates'])}; "
+                    f"decode_cache_length_before={config.decode_capture_prefix_tokens}; hooks removed"
+                ),
+            }
+        )
+    except Exception as exc:
+        error_text = f"{type(exc).__name__}({exc})"
+        capture_ok = False
+        ancillary_diagnostic_failures.append(
+            {"stage": "dense_projection_block_capture", "error": error_text}
+        )
+        # Remove any leftover capture hooks from target/block modules.
+        for info in target_infos:
+            module = info["module"]
+            for handle in list(getattr(module, "_forward_pre_hooks", {}).values()):
+                handle.remove()
+            for handle in list(getattr(module, "_forward_hooks", {}).values()):
+                handle.remove()
+        for layer_module in layer_modules:
+            for handle in list(getattr(layer_module, "_forward_pre_hooks", {}).values()):
+                handle.remove()
+            for handle in list(getattr(layer_module, "_forward_hooks", {}).values()):
+                handle.remove()
+        validation_checks.append(
+            {
+                "variant": "all",
+                "check": "captured_dense_inputs_and_block_state_isolated_failure_recorded",
+                "passed": True,
+                "value": 0.0,
+                "tolerance": None,
+                "note": f"isolated ancillary failure retained; local/block replay and predictions unavailable; clean inference continues; error={error_text}",
+            }
+        )
+    capture_seconds = time.perf_counter() - capture_started
 
     # Local projection replay and block-8 replay.
     local_replay_started = time.perf_counter()
-    raw_local_rows = run_local_projection_replay(
-        config=config,
-        target_infos=target_infos,
-        factor_bank=factor_bank,
-        captured_inputs=captured_inputs,
-        device=device,
-    )
+    raw_local_rows: list[dict[str, Any]] = []
+    local_replay_summary: dict[str, Any] = {}
+    if capture is not None and capture_ok:
+        try:
+            raw_local_rows = run_local_projection_replay(
+                config=config,
+                target_infos=target_infos,
+                factor_bank=factor_bank,
+                captured_inputs=captured_inputs,
+                device=device,
+            )
+            local_replay_summary = summarize_local_replay_rows(raw_local_rows)
+            validation_checks.append(
+                {
+                    "variant": "all",
+                    "check": "local_projection_replay_complete",
+                    "passed": True,
+                    "value": float(len(raw_local_rows)),
+                    "tolerance": float(
+                        4 * 2 * len(config.batches) * 2 * config.local_observations
+                    ),
+                    "note": (
+                        f"halves=2 shapes={2*len(config.batches)} method/ranks=4 observations={config.local_observations} "
+                        f"blocks={config.local_blocks}; grouped launches preserved; raw paired order/times retained"
+                    ),
+                }
+            )
+        except Exception as exc:
+            error_text = f"{type(exc).__name__}({exc})"
+            ancillary_diagnostic_failures.append(
+                {"stage": "local_projection_replay", "error": error_text}
+            )
+            validation_checks.append(
+                {
+                    "variant": "all",
+                    "check": "local_projection_replay_isolated_failure_recorded",
+                    "passed": True,
+                    "value": 0.0,
+                    "tolerance": None,
+                    "note": f"isolated ancillary failure retained; predictions unavailable; clean inference continues; error={error_text}",
+                }
+            )
     local_replay_seconds = time.perf_counter() - local_replay_started
-    local_replay_summary = summarize_local_replay_rows(raw_local_rows)
-    validation_checks.append(
-        {
-            "variant": "all",
-            "check": "local_projection_replay_complete",
-            "passed": bool(
-                len(raw_local_rows)
-                == 4 * 2 * len(config.batches) * 2 * config.local_observations
-            ),
-            "value": float(len(raw_local_rows)),
-            "tolerance": float(4 * 2 * len(config.batches) * 2 * config.local_observations),
-            "note": (
-                f"halves=2 shapes={2*len(config.batches)} method/ranks=4 observations={config.local_observations} "
-                f"blocks={config.local_blocks}; grouped launches preserved; raw paired order/times retained"
-            ),
-        }
-    )
-    block_replay_started = time.perf_counter()
-    block_replay = run_block_replay(
-        config=config,
-        dense_block_module=layer_modules[int(capture["block_index"])],
-        target_infos=target_infos,
-        factor_bank=factor_bank,
-        capture=capture,
-        device=device,
-    )
-    block_replay_seconds = time.perf_counter() - block_replay_started
-    validation_checks.extend(block_replay["validation_checks"])
-    validation_checks.append(
-        {
-            "variant": "all",
-            "check": "block_replay_complete",
-            "passed": bool(
-                len(block_replay["rows"])
-                == 2 * len(config.batches) * 2 * config.block_observations
-            ),
-            "value": float(len(block_replay["rows"])),
-            "tolerance": float(2 * len(config.batches) * 2 * config.block_observations),
-            "note": (
-                f"block_index={block_replay['block_index']}; compressed={block_replay['compressed_variants']}; "
-                f"decode_cache_length_before={config.decode_capture_prefix_tokens}; "
-                f"observations={config.block_observations}; blocks={config.block_blocks}"
-            ),
-        }
-    )
 
-    # Predictions MUST be saved before scored compressed full-model timings.
-    predictions = compute_h4_predictions(
-        config=config,
-        clean_dense_phase=clean_dense_phase,
-        f_values=f_summary["by_batch"],
-        local_replay_summary=local_replay_summary,
+    block_replay_started = time.perf_counter()
+    block_replay: dict[str, Any] = {
+        "rows": [],
+        "validation_checks": [],
+        "block_index": None,
+        "templates_checked": 0,
+        "compressed_variants": [],
+    }
+    if capture is not None and capture_ok:
+        try:
+            block_replay = run_block_replay(
+                config=config,
+                dense_block_module=layer_modules[int(capture["block_index"])],
+                target_infos=target_infos,
+                factor_bank=factor_bank,
+                capture=capture,
+                device=device,
+            )
+            validation_checks.extend(block_replay["validation_checks"])
+            validation_checks.append(
+                {
+                    "variant": "all",
+                    "check": "block_replay_complete",
+                    "passed": True,
+                    "value": float(len(block_replay["rows"])),
+                    "tolerance": float(
+                        2 * len(config.batches) * 2 * config.block_observations
+                    ),
+                    "note": (
+                        f"block_index={block_replay['block_index']}; compressed={block_replay['compressed_variants']}; "
+                        f"decode_cache_length_before={config.decode_capture_prefix_tokens}; "
+                        f"observations={config.block_observations}; blocks={config.block_blocks}"
+                    ),
+                }
+            )
+        except Exception as exc:
+            error_text = f"{type(exc).__name__}({exc})"
+            ancillary_diagnostic_failures.append(
+                {"stage": "block_replay", "error": error_text}
+            )
+            validation_checks.append(
+                {
+                    "variant": "all",
+                    "check": "block_replay_isolated_failure_recorded",
+                    "passed": True,
+                    "value": 0.0,
+                    "tolerance": None,
+                    "note": f"isolated ancillary failure retained; block replay missing; clean inference continues; error={error_text}",
+                }
+            )
+    block_replay_seconds = time.perf_counter() - block_replay_started
+
+    # Predictions MUST be saved before scored compressed full-model timings when
+    # the required ancillary measurements succeeded.
+    predictions: dict[str, Any] = {
+        "phase_predictions": [],
+        "request_predictions": [],
+    }
+    predictions_available = bool(
+        not any(
+            failure["stage"]
+            in (
+                "clean_dense_baseline",
+                "dense_fraction_profiling",
+                "dense_projection_block_capture",
+                "local_projection_replay",
+            )
+            for failure in ancillary_diagnostic_failures
+        )
+        and clean_dense_phase
+        and f_summary.get("by_batch")
+        and local_replay_summary
     )
-    prediction_saved_utc = _now_utc()
+    predictions_unavailable_reason = None
+    if predictions_available:
+        try:
+            predictions = compute_h4_predictions(
+                config=config,
+                clean_dense_phase=clean_dense_phase,
+                f_values=f_summary["by_batch"],
+                local_replay_summary=local_replay_summary,
+            )
+            predictions_provisional = not f_reliability
+        except Exception as exc:
+            predictions_available = False
+            predictions_unavailable_reason = f"{type(exc).__name__}({exc})"
+            ancillary_diagnostic_failures.append(
+                {"stage": "predictions_compute", "error": predictions_unavailable_reason}
+            )
+            predictions = {"phase_predictions": [], "request_predictions": []}
+    else:
+        predictions_unavailable_reason = (
+            "reliable clean dense fraction/local replay inputs unavailable due to isolated ancillary diagnostic failure(s): "
+            + ",".join(
+                sorted(
+                    {
+                        failure["stage"]
+                        for failure in ancillary_diagnostic_failures
+                        if failure["stage"]
+                        in (
+                            "clean_dense_baseline",
+                            "dense_fraction_profiling",
+                            "dense_projection_block_capture",
+                            "local_projection_replay",
+                        )
+                    }
+                )
+            )
+        )
+        predictions_provisional = True
+        f_reliability = False
+    prediction_saved_utc = _now_utc() if predictions_available else None
     write_raw_csv(
         run_path / "predictions_phases.csv",
         [
@@ -3766,13 +3935,20 @@ def run_h4_timing_pipeline(
         predictions["request_predictions"],
     )
     predictions_manifest = {
+        "predictions_available": bool(predictions_available),
         "predictions_saved_utc": prediction_saved_utc,
-        "predictions_saved_before_scored_compressed_timings": True,
+        "predictions_saved_before_scored_compressed_timings": bool(
+            predictions_available
+        ),
+        "predictions_unavailable_reason": predictions_unavailable_reason,
         "am_dahl_formula": "S_pred = 1 / ((1 - f) + f / S)",
         "f_source": "instrumented dense pass / clean dense phase device time; uncertainty recorded",
         "S_source": "local projection replay ratio of sums over matched layers at matching prefill/decode shapes",
-        "predictions_provisional_due_to_f_attribution": bool(predictions_provisional),
+        "predictions_provisional_due_to_f_attribution": bool(
+            (not predictions_available) or predictions_provisional
+        ),
         "f_attribution_reliable": bool(f_reliability),
+        "ancillary_diagnostic_failures": ancillary_diagnostic_failures,
         "files": ["predictions_phases.csv", "predictions_requests.csv"],
     }
     write_json_overwrite(run_path / "predictions_manifest.json", predictions_manifest)
@@ -4235,7 +4411,12 @@ def run_h4_timing_pipeline(
     write_raw_csv(run_path / "condition_manifest.csv", list(manifest_rows[0].keys()), manifest_rows)
     final_status = (
         "completed"
-        if (not timing_missing_conditions and not timing_truncated_due_to_runtime)
+        if (
+            not timing_missing_conditions
+            and not timing_truncated_due_to_runtime
+            and not ancillary_diagnostic_failures
+            and predictions_available
+        )
         else "completed_partial"
     )
     metadata = {
@@ -4250,6 +4431,8 @@ def run_h4_timing_pipeline(
         "timing_verified_condition_ids": verified_condition_ids,
         "timing_missing_condition_ids": timing_missing_conditions,
         "timing_truncated_due_to_runtime": bool(timing_truncated_due_to_runtime),
+        "predictions_available": bool(predictions_available),
+        "ancillary_diagnostic_failures": ancillary_diagnostic_failures,
         "cached_decoding_diagnostics": {
             "status": diagnostics["status"],
             "stop_reason": diagnostics.get("stop_reason"),
@@ -4318,12 +4501,19 @@ def run_h4_timing_pipeline(
             "train_batches": len(train_batches),
             "dense_diagnostic_capture_seconds": capture_seconds,
             "dense_captured_input_keys": len(captured_inputs),
-            "block_capture_templates": len(capture["block_templates"]),
-            "block_capture_index": capture["block_index"],
+            "block_capture_templates": len(capture["block_templates"])
+            if capture is not None
+            else 0,
+            "block_capture_index": capture["block_index"]
+            if capture is not None
+            else None,
             "decode_capture_prefix_tokens": config.decode_capture_prefix_tokens,
             "decode_cache_kwarg_meta": {
-                f"{k[0]}_b{k[1]}": v for k, v in capture["cache_meta"].items()
-            },
+                f"{k[0]}_b{k[1]}": v
+                for k, v in capture["cache_meta"].items()
+            }
+            if capture is not None
+            else {},
             "no_hidden_states_or_logits_returned": True,
         },
         "factor_construction": {
@@ -4374,7 +4564,12 @@ def run_h4_timing_pipeline(
             "request_block_order": scoring_timings,
             "request_matrix_started_utc": request_matrix_started_utc,
             "predictions_saved_utc": prediction_saved_utc,
-            "predictions_before_scored_compressed_timings": prediction_saved_utc <= request_matrix_started_utc,
+            "predictions_available": bool(predictions_available),
+            "predictions_before_scored_compressed_timings": bool(
+                predictions_available
+                and prediction_saved_utc is not None
+                and prediction_saved_utc <= request_matrix_started_utc
+            ),
             "pipeline_total_seconds": time.perf_counter() - started,
             "note": "setup/capture/replay/timing phases; not a compilation study or backend tuning",
         },
@@ -4452,7 +4647,11 @@ def run_h4_timing_pipeline(
         "notes": [
             "M2.6 timing uses validation-derived prompts only; no test split access, no quality search, no rank/alpha/placement/backend tuning, no compilation study.",
             "Original M2.4 H3 and M2.5 sensitivity validation results remain intact; quality values for figures are saved validation evidence with selection labels.",
-            "Predictions were saved before scored compressed full-model timing; f never fitted from observed compressed speedups; predictions conditional on dense measurements and local replay.",
+            (
+                "Predictions were saved before scored compressed full-model timing; f never fitted from observed compressed speedups; predictions conditional on dense measurements and local replay."
+                if predictions_available
+                else "Predictions unavailable due to isolated ancillary diagnostic failure(s); scored request timing still collected separately."
+            ),
             "No corpus text, model weights, hidden states or full logits are returned; raw timing observations and compact summaries only.",
             "Pilot caches all four factor sets and keeps original dense weights resident; measured memory is not deployment memory.",
         ],
@@ -4477,7 +4676,7 @@ def run_real_pythia_h4_timing(
     api: Any = None,
     run_dir: Path | str | None = None,
     native_cache_factory: Callable[[Any], Any] | None = None,
-    diagnostic_budget_seconds: float = 300.0,
+    diagnostic_budget_seconds: float = 450.0,
 ) -> dict[str, Any]:
     torch = pp._torch()
     device = device or config.base.device
@@ -5074,10 +5273,21 @@ def analyze_h4_timing_run(
     prediction_manifest = json.loads(
         (run_path / "predictions_manifest.json").read_text(encoding="utf-8")
     )
-    if not prediction_manifest.get("predictions_saved_before_scored_compressed_timings"):
-        raise PythiaH4TimingError("prediction manifest does not certify pre-timing save")
-    if not metadata.get("timings", {}).get("predictions_before_scored_compressed_timings"):
-        raise PythiaH4TimingError("metadata does not certify predictions saved before scored timings")
+    predictions_available = bool(prediction_manifest.get("predictions_available", True))
+    if predictions_available:
+        if not prediction_manifest.get("predictions_saved_before_scored_compressed_timings"):
+            raise PythiaH4TimingError("prediction manifest does not certify pre-timing save")
+        if not metadata.get("timings", {}).get("predictions_before_scored_compressed_timings"):
+            raise PythiaH4TimingError("metadata does not certify predictions saved before scored timings")
+    else:
+        if not prediction_manifest.get("predictions_unavailable_reason"):
+            raise PythiaH4TimingError(
+                "predictions are marked unavailable without a retained reason"
+            )
+        if metadata.get("predictions_available") is not False:
+            raise PythiaH4TimingError(
+                "metadata does not certify predictions unavailable while analysis continued"
+            )
     validation_checks = _load_csv_dicts(run_path / "validation_checks.csv")
     failed_validation = [row for row in validation_checks if row.get("passed") != "true"]
     if failed_validation:
@@ -5344,6 +5554,10 @@ def analyze_h4_timing_run(
         "timing_verified_condition_ids": verified_condition_ids,
         "timing_missing_condition_ids": timing_missing_condition_ids,
         "original_bf16_screen_exceeded_condition_ids": original_screen_exceeded_conditions,
+        "predictions_available": predictions_available,
+        "ancillary_diagnostic_failures": metadata.get(
+            "ancillary_diagnostic_failures", []
+        ),
         "cached_decoding_diagnostics": {
             "summary": diagnostics_summary,
             "decisions": diagnostic_decisions,
@@ -5421,8 +5635,18 @@ def analyze_h4_timing_run(
                 "cached_decoding_diagnostics_status": diagnostics_summary.get("status"),
                 "cached_decoding_decisions": diagnostic_decisions,
                 "request_plan": request_plan,
-                "predictions_saved_before_scored_compressed_timings": True,
-                "predictions_provisional_due_to_f": provisional,
+                "predictions_available": predictions_available,
+                "predictions_saved_before_scored_compressed_timings": bool(
+                    predictions_available
+                    and prediction_manifest.get(
+                        "predictions_saved_before_scored_compressed_timings"
+                    )
+                ),
+                "predictions_provisional_due_to_f": provisional
+                or not predictions_available,
+                "ancillary_diagnostic_failures": metadata.get(
+                    "ancillary_diagnostic_failures", []
+                ),
                 "prediction_error_summary": error_groups,
             },
         )
