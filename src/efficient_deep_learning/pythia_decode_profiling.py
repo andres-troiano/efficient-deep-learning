@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import contextlib
 import csv
-import hashlib
 import json
 import math
 import random
@@ -526,13 +525,10 @@ def load_reference_prompt_evidence(m26_run_dir: Path | str | None = None) -> dic
 
 
 def _tensor_shape_bytes_sha256(values: Sequence[int]) -> str:
-    import numpy as np
-
-    arr = np.asarray(list(int(v) for v in values), dtype=np.int64)
-    digest = hashlib.sha256()
-    digest.update(str((1, len(arr))).encode("utf-8"))
-    digest.update(arr.tobytes())
-    return digest.hexdigest()
+    """Reuse the original M2.6 diagnostics._history_sha256 implementation directly."""
+    torch = pp._torch()
+    tensor = torch.tensor(list(int(v) for v in values), dtype=torch.long)
+    return h4d._history_sha256(tensor, torch)
 
 
 def verify_prompt_reference(
@@ -887,7 +883,18 @@ def extract_trace_records(events: Iterable[Any]) -> list[dict[str, Any]]:
                 or "cudamemcpy" in lower
             )
             is_memset = "memset" in at_lower or "memset" in lower
-            kind = "device_copy" if (is_memcpy or is_memset) else "device_kernel"
+            is_device_annotation = bool(
+                is_annotation
+                or "annotation" in at_lower
+                or name == TRACE_WINDOW_ANNOTATION
+                or name.startswith(MODULE_RANGE_ANNOTATION.split(":", 1)[0])
+            )
+            if is_device_annotation:
+                kind = "device_annotation"
+                is_memcpy = False
+                is_memset = False
+            else:
+                kind = "device_copy" if (is_memcpy or is_memset) else "device_kernel"
             records.append(
                 {
                     "kind": kind,
@@ -905,7 +912,7 @@ def extract_trace_records(events: Iterable[Any]) -> list[dict[str, Any]]:
                     "external_id": int(getattr(event, "external_id", 0) or 0),
                     "cpu_parent_id": getattr(getattr(event, "cpu_parent", None), "id", None),
                     "self_cpu_us": 0.0,
-                    "is_annotation": False,
+                    "is_annotation": bool(is_device_annotation),
                     "copy_activity": bool(is_memcpy or is_memset),
                     "memcpy_activity": bool(is_memcpy),
                     "memset_activity": bool(is_memset),
@@ -1068,7 +1075,10 @@ def summarize_trace_records(
         "event_count_device": sum(
             1
             for r in records
-            if str(r.get("kind", "")).startswith("device")
+            if str(r.get("kind", "")) in ("device_kernel", "device_copy")
+        ),
+        "event_count_device_annotations": sum(
+            1 for r in records if r.get("kind") == "device_annotation"
         ),
     }
     if not window_records:
@@ -1149,7 +1159,9 @@ def summarize_trace_records(
         rec["in_mlp_expansion_module_range"] = False
 
     device_records = [
-        r for r in records if str(r.get("kind", "")).startswith("device")
+        r
+        for r in records
+        if str(r.get("kind", "")) in ("device_kernel", "device_copy")
     ]
     kernel_records = [r for r in device_records if r.get("kind") == "device_kernel"]
     copy_records = [r for r in device_records if r.get("kind") == "device_copy"]
@@ -1933,6 +1945,23 @@ def _make_prefill_diagnostic(
     return result
 
 
+def _active_target_infos(
+    model: Any, target_infos: Sequence[Mapping[str, Any]]
+) -> list[dict[str, Any]]:
+    """Resolve currently installed target modules (dense original or factored replacement)."""
+    active: list[dict[str, Any]] = []
+    for info in target_infos:
+        module_name = str(info["module_name"])
+        active.append(
+            {
+                "layer_index": info.get("layer_index"),
+                "module_name": module_name,
+                "module": model.get_submodule(module_name),
+            }
+        )
+    return active
+
+
 @contextlib.contextmanager
 def _module_range_hooks(torch: Any, target_infos: Sequence[Mapping[str, Any]], annotation: str):
     """Confine module-range record_function hooks to one separate diagnostic pass."""
@@ -2117,8 +2146,10 @@ def _run_profiling_stage(
     for spec in specs:
         cid = str(spec["condition_id"])
         install_info = None
+        active_target_infos: list[dict[str, Any]] | None = None
         try:
             install_info = install_condition(spec)
+            active_target_infos = _active_target_infos(model, target_infos)
             # ---- Batch-1 steady cached decode forced-history slice ----
             slice_meta = {
                 "prefix_cache_length": prefix_length,
@@ -2177,7 +2208,7 @@ def _run_profiling_stage(
 
             # Unprofiled pass with module ranges only to measure hook cost (separate pass).
             try:
-                with _module_range_hooks(torch, target_infos, MODULE_RANGE_ANNOTATION):
+                with _module_range_hooks(torch, active_target_infos, MODULE_RANGE_ANNOTATION):
                     hook_run = _make_forced_history_slice(
                         model=model,
                         interface=interface,
@@ -2307,7 +2338,7 @@ def _run_profiling_stage(
 
             # Profiled pass with module ranges (separate).
             try:
-                with _module_range_hooks(torch, target_infos, MODULE_RANGE_ANNOTATION):
+                with _module_range_hooks(torch, active_target_infos, MODULE_RANGE_ANNOTATION):
                     range_run = _make_forced_history_slice(
                         model=model,
                         interface=interface,
@@ -2487,7 +2518,7 @@ def _run_profiling_stage(
                             ),
                         }
                     )
-                with _module_range_hooks(torch, target_infos, MODULE_RANGE_ANNOTATION):
+                with _module_range_hooks(torch, active_target_infos, MODULE_RANGE_ANNOTATION):
                     prefill_range = _make_prefill_diagnostic(
                         model=model,
                         interface=interface,
@@ -2541,13 +2572,15 @@ def _run_profiling_stage(
                     raise PythiaDecodeProfilingError(
                         f"factored modules remain after profiling condition {cid}"
                     )
-                for info in target_infos:
-                    module = info["module"]
+                modules_to_check: list[Any] = [info["module"] for info in target_infos]
+                if active_target_infos is not None:
+                    modules_to_check.extend(info["module"] for info in active_target_infos)
+                for module in dict.fromkeys(modules_to_check):
                     if pp.module_forward_pre_hook_count(module) != 0 or len(
                         getattr(module, "_forward_hooks", {})
                     ) != 0:
                         raise PythiaDecodeProfilingError(
-                            f"hooks remain on target layer {info['layer_index']} after profiling"
+                            f"hooks remain on a target module after profiling condition {cid}"
                         )
             except Exception as exc:
                 failures.append(
@@ -2713,8 +2746,14 @@ def run_decode_profiling_pipeline(
     native_cache_factory: Callable[[Any], Any] | None = None,
     reference_prompt_check: Mapping[str, Any] | None = None,
     profiler_factory: Callable[[Sequence[Any]], Any] | None = None,
+    diagnostic_budget_seconds: float | None = None,
 ) -> dict[str, Any]:
     torch = pp._torch()
+    effective_diagnostic_budget_seconds = (
+        float(diagnostic_budget_seconds)
+        if diagnostic_budget_seconds is not None
+        else float(config.diagnostic_budget_seconds)
+    )
     started = time.perf_counter()
     run_path = Path(output_dir)
     run_path.mkdir(parents=True, exist_ok=True)
@@ -3023,7 +3062,7 @@ def run_decode_profiling_pipeline(
         baseline_logits=baseline_logits,
         fixed_input_ids=fixed_input_ids,
         fixed_attention_mask=fixed_attention_mask,
-        deadline_epoch_seconds=time.time() + float(config.diagnostic_budget_seconds),
+        deadline_epoch_seconds=time.time() + effective_diagnostic_budget_seconds,
     )
     diagnostics_seconds = time.perf_counter() - diagnostics_started
     # Remove diagnostic files that contain raw token IDs (argmax token IDs) and bulky
@@ -3048,7 +3087,7 @@ def run_decode_profiling_pipeline(
             "decision_rule": diagnostics.get("decision_rule"),
             "decisions": diagnostics["decisions"],
             "diagnostics_seconds_pipeline": diagnostics_seconds,
-            "diagnostic_budget_seconds": float(config.diagnostic_budget_seconds),
+            "diagnostic_budget_seconds": effective_diagnostic_budget_seconds,
         },
     )
     decisions_by_condition = {row["condition_id"]: row for row in diagnostics["decisions"]}
@@ -3972,6 +4011,7 @@ def run_real_decode_profiling(
     native_cache_factory: Callable[[Any], Any] | None = None,
     reference_evidence: Mapping[str, Any] | None = None,
     profiler_factory: Callable[[Sequence[Any]], Any] | None = None,
+    diagnostic_budget_seconds: float | None = None,
 ) -> dict[str, Any]:
     torch = pp._torch()
     device = device or config.base.device
@@ -4099,6 +4139,11 @@ def run_real_decode_profiling(
         native_cache_factory=native_cache_factory,
         reference_prompt_check=prompt_reference_check,
         profiler_factory=profiler_factory,
+        diagnostic_budget_seconds=(
+            float(diagnostic_budget_seconds)
+            if diagnostic_budget_seconds is not None
+            else float(config.diagnostic_budget_seconds)
+        ),
     )
     result["run_id"] = run_dir.name
     result["revisions"] = revisions

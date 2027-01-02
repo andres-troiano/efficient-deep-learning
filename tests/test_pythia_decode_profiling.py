@@ -19,9 +19,11 @@ import pytest
 from efficient_deep_learning import pythia_cached_decoding as cd
 from efficient_deep_learning import pythia_decode_profiling as dp
 from efficient_deep_learning import pythia_full_model as fm
+from efficient_deep_learning import pythia_h4_diagnostics as h4d
 from efficient_deep_learning import pythia_h4_timing as h4
 from efficient_deep_learning import pythia_layers as pl
 from efficient_deep_learning import pythia_projection as pp
+from efficient_deep_learning import pythia_validation_sensitivity as sv
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 MODAL_SCRIPT = REPO_ROOT / "experiments" / "modal_a10_pythia_decode_profiling.py"
@@ -378,6 +380,16 @@ def test_trace_summary_missing_cuda_events_and_family_attribution() -> None:
             end=1000.0,
             is_user_annotation=True,
         ),
+        # CUDA user-annotation range record: must not count as a device kernel/busy interval.
+        _fake_event(
+            device_type="DeviceType.CUDA",
+            name=dp.TRACE_WINDOW_ANNOTATION,
+            start=0.0,
+            end=1000.0,
+            is_user_annotation=True,
+            activity_type="gpu_user_annotation",
+            stream=7,
+        ),
         _fake_event(
             device_type="DeviceType.CPU",
             name=dp.MODULE_RANGE_ANNOTATION,
@@ -470,6 +482,7 @@ def test_trace_summary_missing_cuda_events_and_family_attribution() -> None:
     valid = dp.summarize_trace_records(records, include_excerpt=True, excerpt_limit=5)
     assert valid["status"] == "completed"
     assert valid["cuda_kernel_events_present"] is True
+    assert valid["event_count_device_annotations"] == 1
     assert valid["gpu_kernel_event_count"] == 3
     assert valid["gpu_copy_event_count"] == 1
     assert valid["gpu_event_counts_by_family"]["mlp_expansion_linear"] == 1
@@ -597,6 +610,58 @@ def test_fixed_history_slice_cache_isolation_module_ranges_and_cpu_profiler() ->
         assert len(module._forward_hooks) == 0
 
 
+def test_module_range_hooks_attach_to_active_installed_modules() -> None:
+    torch = pytest.importorskip("torch")
+    helpers = _load_h4_test_helpers()
+    model = helpers._make_tiny_cached_lm(k=8, n=12, layers=3, vocab=17, seed=123)
+    target_infos = pl.locate_layer_modules(model, fm.projection_config_for_data(_tiny_profiling_config().base))
+    gen = torch.Generator().manual_seed(9)
+    rank = 2
+    factors_by_layer = {
+        0: (
+            torch.randn((rank, 8), generator=gen) * 0.1,
+            torch.randn((12, rank), generator=gen) * 0.1,
+        )
+    }
+    install = sv.install_subset_variant(
+        model,
+        target_infos,
+        factors_by_layer,
+        replaced_layers=(0,),
+        method="activation_aware_svd",
+        rank=rank,
+        condition_id="activation_aware_svd_r2",
+        require_bfloat16=False,
+    )
+    try:
+        active = dp._active_target_infos(model, target_infos)
+        assert active[0]["module"] is not target_infos[0]["module"]
+        assert fm.is_factored_linear(active[0]["module"])
+        x = torch.randn((2, 8), generator=gen)
+        with torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.CPU],
+            record_shapes=False,
+            with_stack=False,
+        ) as prof:
+            with dp._module_range_hooks(torch, active, dp.MODULE_RANGE_ANNOTATION):
+                y = active[0]["module"](x)
+        assert tuple(y.shape) == (2, 12)
+        records = dp.extract_trace_records(prof.events())
+        module_ranges = [
+            r
+            for r in records
+            if r["kind"] == "cpu_annotation" and r["name"] == dp.MODULE_RANGE_ANNOTATION
+        ]
+        assert module_ranges
+        for info in active:
+            module = info["module"]
+            assert pp.module_forward_pre_hook_count(module) == 0
+            assert len(module._forward_hooks) == 0
+    finally:
+        sv.restore_subset_variant(model, target_infos, install)
+    assert all(not fm.is_factored_linear(m) for m in model.modules())
+
+
 def test_prompt_reference_match_and_drift_detection(tmp_path: Path) -> None:
     config = _tiny_profiling_config()
     articles = [
@@ -623,6 +688,12 @@ def test_prompt_reference_match_and_drift_detection(tmp_path: Path) -> None:
     # Compute a matching history hash for prompt 0 using the same rule as diagnostics.
     full = list(prompts_tokens[0]) + list(articles[0].tokens[128:191])
     matching_hash = dp._tensor_shape_bytes_sha256(full)
+    # Cross-check byte-for-byte against the existing M2.6 history hash helper.
+    import torch as _torch
+
+    assert matching_hash == h4d._history_sha256(
+        _torch.tensor(full, dtype=_torch.long), _torch
+    )
     reference = {
         "available": True,
         "prompt_rows": rows,
@@ -953,17 +1024,6 @@ def test_run_real_orchestration_uses_prompt_reference_and_stops_on_drift(
 
     captured: dict[str, object] = {}
 
-    def fake_pipeline(**kwargs):
-        captured.update(kwargs)
-        return {
-            "status": "completed",
-            "diagnostic_status": "completed",
-            "profiling_status": "completed",
-            "run_dir": str(kwargs["output_dir"]),
-            "metadata": {"status": "completed", "counts": {}},
-            "function_duration_seconds": 0.0,
-        }
-
     monkeypatch.setattr(pp, "resolve_revisions", lambda cfg, api=None: revisions)
     monkeypatch.setattr(pp, "load_tokenizer_reference", lambda cfg, revs: helpers._TinyTokenizer())
     monkeypatch.setattr(
@@ -977,20 +1037,10 @@ def test_run_real_orchestration_uses_prompt_reference_and_stops_on_drift(
     monkeypatch.setattr(fm, "prepare_train_calibration_windows", fake_prepare)
     monkeypatch.setattr(fm, "select_validation_articles", fake_select)
     monkeypatch.setattr(h4, "load_h4_causal_lm", fake_load_model)
-    monkeypatch.setattr(dp, "run_decode_profiling_pipeline", fake_pipeline)
-    result = dp.run_real_decode_profiling(
-        config,
-        run_root=tmp_path,
-        device="cpu",
-        run_dir=tmp_path / "run_ok",
-        reference_evidence=None,
-    )
-    assert result["status"] == "completed"
-    assert model_loaded["called"] is True
-    assert captured["reference_prompt_check"]["status"] == "reference_not_available"
-    assert captured["reference_prompt_check"]["passed"] is None
-    # Drift in reference prompt hash stops before model loading/timing.
-    model_loaded["called"] = False
+
+    def failing_factory(_activities):
+        raise RuntimeError("injected_profiler_failure_for_real_orchestration")
+
     selection = h4.select_validation_prompts(config, validation_articles)
     expected_rows = [
         {
@@ -1002,13 +1052,50 @@ def test_run_real_orchestration_uses_prompt_reference_and_stops_on_drift(
         }
         for row in selection["metadata"]["prompts"]
     ]
-    drift_reference = {
+    hash_map = {}
+    for prompt_id, tokens in enumerate(selection["prompts_tokens"]):
+        article = validation_articles[prompt_id]
+        full = list(tokens) + list(article.tokens[128:191])
+        hash_map[str(prompt_id)] = h4d._history_sha256(
+            torch.tensor(full, dtype=torch.long), torch
+        )
+    matching_reference = {
         "available": True,
         "prompt_rows": expected_rows,
         "history_max_length": 191,
-        "history_sha256_main": {"0": "0" * 64},
+        "history_sha256_main": hash_map,
+        "decode_capture_article_ids_by_batch": {
+            "1": ["v0"],
+            "8": [f"v{i}" for i in range(8)],
+        },
         "source_run_id": "synthetic",
     }
+    run_dir = tmp_path / "run_ok"
+    result = dp.run_real_decode_profiling(
+        config,
+        run_root=tmp_path,
+        device="cpu",
+        run_dir=run_dir,
+        reference_evidence=matching_reference,
+        native_cache_factory=lambda m: m._new_native_cache(),
+        profiler_factory=failing_factory,
+        diagnostic_budget_seconds=120.0,
+    )
+    assert result["status"] == "completed_partial"
+    assert result["profiling_status"] == "trace_failed"
+    assert model_loaded["called"] is True
+    metadata = json.loads((run_dir / "metadata.json").read_text(encoding="utf-8"))
+    assert metadata["reference_prompt_check"]["status"] == "matched"
+    assert metadata["reference_prompt_check"]["passed"] is True
+    assert metadata["counts"]["clean_requests"] == 4
+    assert (run_dir / "clean_results_manifest.json").is_file()
+    analysis = dp.analyze_decode_profiling_run(run_dir, resamples=60, seed=11)
+    assert analysis["verified"] is True
+    assert analysis["trace_evidence_valid"] is False
+    # Drift in reference prompt hash stops before model loading/timing.
+    model_loaded["called"] = False
+    drift_reference = json.loads(json.dumps(matching_reference))
+    drift_reference["history_sha256_main"]["0"] = "0" * 64
     with pytest.raises(dp.PythiaDecodeProfilingError, match="prompt reference drift"):
         dp.run_real_decode_profiling(
             config,
@@ -1016,6 +1103,9 @@ def test_run_real_orchestration_uses_prompt_reference_and_stops_on_drift(
             device="cpu",
             run_dir=tmp_path / "run_drift",
             reference_evidence=drift_reference,
+            native_cache_factory=lambda m: m._new_native_cache(),
+            profiler_factory=failing_factory,
+            diagnostic_budget_seconds=120.0,
         )
     assert model_loaded["called"] is False
 
