@@ -120,13 +120,17 @@ def _extract_archive_bytes(raw: bytes, destination: Path) -> dict[str, object]:
 
 
 def _run_remote_pilot(excluded_validation_article_ids: list[str] | tuple[str, ...]) -> dict[str, object]:
-    from efficient_deep_learning import projection_benchmark as benchmark
+    from efficient_deep_learning import benchmark_results as results
+    from efficient_deep_learning import pythia_full_model as full_model
+    from efficient_deep_learning import pythia_h4_diagnostics as h4d
     from efficient_deep_learning import pythia_h4_timing as h4
+    from efficient_deep_learning import projection_benchmark as benchmark
 
     started = time.perf_counter()
     created_utc = _utc_now_iso()
     torch_module = benchmark.import_torch()
     device = "cuda"
+    run_dir: Path | None = None
     try:
         benchmark.resolve_device(torch_module, device)
         if not bool(torch_module.cuda.is_bf16_supported()):
@@ -146,6 +150,47 @@ def _run_remote_pilot(excluded_validation_article_ids: list[str] | tuple[str, ..
             raise ValueError(
                 f"expected exactly {EXPECTED_EXCLUSIONS} unique excluded validation article IDs"
             )
+        run_dir = results.create_run_directory(Path(REMOTE_RUN_ROOT), "pythia_h4_timing")
+        # Tiny actual GPTNeoX check runs before loading real weights.
+        tiny = h4d.run_tiny_gpt_neox_offline_check(device=device, output_dir=run_dir)
+        if not bool(tiny.get("all_passed")):
+            results.write_json(
+                run_dir / "failure_diagnostics.json",
+                {
+                    "status": "diagnostic_only",
+                    "diagnostics": {
+                        "error": "tiny GPTNeoX offline check failed before loading real weights",
+                        "tiny_check": tiny,
+                    },
+                    "metadata": {
+                        "run_id": run_dir.name,
+                        "created_utc": created_utc,
+                        "status": "diagnostic_only",
+                        "environment": environment,
+                        "function_duration_seconds": time.perf_counter() - started,
+                    },
+                },
+            )
+            archive = _archive_run_dir(run_dir)
+            return {
+                "status": "diagnostic_only",
+                "diagnostics": {
+                    "error": "tiny GPTNeoX offline check failed before loading real weights",
+                    "tiny_check": tiny,
+                },
+                "metadata": {
+                    "run_id": run_dir.name,
+                    "created_utc": created_utc,
+                    "status": "diagnostic_only",
+                    "environment": environment,
+                    "function_duration_seconds": time.perf_counter() - started,
+                },
+                "run_dir": str(run_dir),
+                "function_duration_seconds": time.perf_counter() - started,
+                "gpu_check": gpu_check,
+                "environment": environment,
+                "archive": archive,
+            }
         config = h4.default_h4_timing_config(
             excluded_validation_article_ids=exclusions,
             expected_exclusions=EXPECTED_EXCLUSIONS,
@@ -154,37 +199,86 @@ def _run_remote_pilot(excluded_validation_article_ids: list[str] | tuple[str, ..
         if len(h4.condition_specs(config)) != 6:
             raise ValueError("M2.6 fixed grid did not produce six conditions")
         result = h4.run_real_pythia_h4_timing(
-            config, run_root=Path(REMOTE_RUN_ROOT), device=device
+            config,
+            run_root=Path(REMOTE_RUN_ROOT),
+            device=device,
+            run_dir=run_dir,
         )
+        if result.get("run_dir"):
+            run_dir = Path(str(result["run_dir"]))
     except benchmark.CudaUnavailableError as exc:
-        return _failure_result(
-            status="device_check_failed",
-            diagnostics={"error": str(exc)},
-            created_utc=created_utc,
-            started=started,
-            environment=benchmark.environment_info(torch_module, device),
-        )
+        archive = _archive_run_dir(run_dir) if run_dir is not None else None
+        return {
+            **_failure_result(
+                status="device_check_failed",
+                diagnostics={"error": str(exc)},
+                created_utc=created_utc,
+                started=started,
+                environment=benchmark.environment_info(torch_module, device),
+            ),
+            **({"archive": archive, "run_dir": str(run_dir)} if archive else {}),
+        }
     except benchmark.DeviceCompatibilityError as exc:
-        return _failure_result(
-            status="device_check_failed",
-            diagnostics=exc.diagnostics,
-            created_utc=created_utc,
-            started=started,
-            environment=benchmark.environment_info(torch_module, device),
-        )
+        archive = _archive_run_dir(run_dir) if run_dir is not None else None
+        return {
+            **_failure_result(
+                status="device_check_failed",
+                diagnostics=exc.diagnostics,
+                created_utc=created_utc,
+                started=started,
+                environment=benchmark.environment_info(torch_module, device),
+            ),
+            **({"archive": archive, "run_dir": str(run_dir)} if archive else {}),
+        }
     except Exception as exc:
+        environment = benchmark.environment_info(torch_module, device)
+        failure_payload: dict[str, object] = {
+            "status": "pilot_failed",
+            "diagnostics": {"error": repr(exc)},
+            "created_utc": created_utc,
+            "function_duration_seconds": time.perf_counter() - started,
+            "environment": environment,
+        }
+        if run_dir is not None:
+            try:
+                results.write_json(run_dir / "failure_diagnostics.json", failure_payload)
+            except Exception:
+                pass
+            archive = _archive_run_dir(run_dir)
+            return {
+                "status": "pilot_failed",
+                "diagnostics": {"error": repr(exc)},
+                "metadata": {
+                    "run_id": run_dir.name,
+                    "created_utc": created_utc,
+                    "status": "pilot_failed",
+                    "environment": environment,
+                    "function_duration_seconds": time.perf_counter() - started,
+                },
+                "run_dir": str(run_dir),
+                "function_duration_seconds": time.perf_counter() - started,
+                "archive": archive,
+            }
         return _failure_result(
             status="pilot_failed",
             diagnostics={"error": repr(exc)},
             created_utc=created_utc,
             started=started,
-            environment=benchmark.environment_info(torch_module, device),
+            environment=environment,
         )
-    run_dir = Path(result["run_dir"])
+    if run_dir is None:
+        return _failure_result(
+            status="pilot_failed",
+            diagnostics={"error": "run directory was not created"},
+            created_utc=created_utc,
+            started=started,
+            environment=environment,
+        )
     archive = _archive_run_dir(run_dir)
     metadata = result["metadata"]
     compact = {
-        "status": "completed",
+        "status": result.get("status", "completed"),
+        "diagnostic_status": result.get("diagnostic_status"),
         "run_id": result.get("run_id"),
         "remote_run_dir": str(run_dir),
         "function_duration_seconds": time.perf_counter() - started,
@@ -194,6 +288,25 @@ def _run_remote_pilot(excluded_validation_article_ids: list[str] | tuple[str, ..
         "software": result.get("software"),
         "counts": metadata.get("counts"),
         "checks_summary": metadata.get("checks_summary"),
+        "timing_verified_condition_ids": metadata.get(
+            "timing_verified_condition_ids"
+        ),
+        "timing_missing_condition_ids": metadata.get(
+            "timing_missing_condition_ids"
+        ),
+        "cached_decoding_diagnostics": {
+            key: (metadata.get("cached_decoding_diagnostics") or {}).get(key)
+            for key in (
+                "status",
+                "stop_reason",
+                "decisions",
+                "failures",
+                "fp32_selected_cases",
+                "cache_interface",
+                "native_model_forward",
+                "seconds",
+            )
+        },
         "memory": {
             key: metadata.get("memory", {}).get(key)
             for key in (
@@ -226,7 +339,6 @@ def _run_remote_pilot(excluded_validation_article_ids: list[str] | tuple[str, ..
     }
     return compact
 
-
 @app.function(
     image=image,
     gpu=PILOT_GPU,
@@ -243,7 +355,7 @@ def run_a10_pythia_h4_timing(
 
 @app.local_entrypoint()
 def main() -> None:
-    """Submit the bounded H4 timing pilot, retrieve archive and verify outputs."""
+    """Submit the bounded H4 timing recovery, retrieve archive and verify outputs."""
     from efficient_deep_learning import benchmark_results as results
     from efficient_deep_learning import pythia_full_model as full_model
     from efficient_deep_learning import pythia_h4_timing as h4
@@ -257,7 +369,11 @@ def main() -> None:
         excluded_validation_article_ids=list(exclusions)
     )
     client_elapsed = time.perf_counter() - client_started
-    if result.get("status") != "completed":
+    status = str(result.get("status", "pilot_failed"))
+    archive = result.get("archive")
+    is_scored_run = status in ("completed", "completed_partial")
+    is_diagnostic_only = status == "diagnostic_only"
+    if archive is None and status not in ("completed", "completed_partial"):
         failure_dir = results.create_run_directory(
             LOCAL_RUN_ROOT, "modal_a10_pythia_h4_timing_failure"
         )
@@ -266,14 +382,18 @@ def main() -> None:
         payload["excluded_validation_article_ids"] = list(exclusions)
         results.write_json(failure_dir / "failure_diagnostics.json", payload)
         print(
-            f"Pythia H4 timing pilot did not complete: status={result.get('status')}; "
+            f"Pythia H4 timing pilot did not complete: status={status}; "
             f"saved diagnostics to {failure_dir}"
         )
         return
-    local_dir = results.create_run_directory(LOCAL_RUN_ROOT, "modal_a10_pythia_h4_timing")
-    archive = result.get("archive")
-    if not archive:
+    if archive is None:
         raise RuntimeError("remote result did not include an output archive")
+    run_prefix = (
+        "modal_a10_pythia_h4_timing"
+        if (is_scored_run or is_diagnostic_only)
+        else "modal_a10_pythia_h4_timing_failure"
+    )
+    local_dir = results.create_run_directory(LOCAL_RUN_ROOT, run_prefix)
     raw = base64.b64decode(archive["archive_b64"])
     if hashlib.sha256(raw).hexdigest() != archive["archive_sha256"]:
         raise RuntimeError("archive checksum mismatch")
@@ -284,7 +404,8 @@ def main() -> None:
         "local_run_id": local_dir.name,
         "remote_run_id": result.get("run_id"),
         "remote_run_dir": result.get("remote_run_dir"),
-        "status": result.get("status"),
+        "status": status,
+        "diagnostic_status": result.get("diagnostic_status"),
         "client_elapsed_seconds": client_elapsed,
         "function_duration_seconds": result.get("function_duration_seconds"),
         "archive_sha256": archive["archive_sha256"],
@@ -293,7 +414,7 @@ def main() -> None:
         "extracted_file_count": extracted["extracted_file_count"],
         "extracted_member_names": extracted["member_names"],
         "command": "uv run --extra pilot modal run experiments/modal_a10_pythia_h4_timing.py",
-        "evidence_scope": "M2.6 H4 generation timing pilot; prefill/cached decode/request/text-path separate; validation quality reused; not test evidence",
+        "evidence_scope": "M2.6 H4 generation timing recovery with cached-decoding diagnostics; prefill/cached decode/request/text-path separate; validation quality reused; not test evidence",
         "profiling_enabled": False,
         "excluded_validation_article_ids": list(exclusions),
     }
@@ -303,6 +424,22 @@ def main() -> None:
     compact["client_elapsed_seconds"] = client_elapsed
     compact["excluded_validation_article_ids"] = list(exclusions)
     results.write_json(local_dir / "summary.json", compact)
+    if not is_scored_run:
+        payload = dict(result)
+        payload["client_elapsed_seconds"] = client_elapsed
+        payload["excluded_validation_article_ids"] = list(exclusions)
+        if (local_dir / "failure_diagnostics.json").exists():
+            results.write_json(local_dir / "retrieval_failure_summary.json", payload)
+        else:
+            results.write_json(local_dir / "failure_diagnostics.json", payload)
+        print(
+            f"Pythia H4 timing recovery saved diagnostics to {local_dir} "
+            f"(status={status}; diagnostic_status={result.get('diagnostic_status')}; "
+            f"files={extracted['extracted_file_count']} archive_bytes={archive['archive_size_bytes']} "
+            f"function_duration_seconds={result.get('function_duration_seconds'):.3f} "
+            f"client_elapsed_seconds={client_elapsed:.3f})"
+        )
+        return
     analysis = h4.analyze_h4_timing_run(local_dir)
     print(f"Saved Pythia H4 timing outputs to {local_dir}")
     print(
@@ -311,5 +448,5 @@ def main() -> None:
         f"client_elapsed_seconds={client_elapsed:.3f}"
     )
     print(
-        f"verified=True prediction_error_overall={analysis['prediction_error_summary']['overall']}"
+        f"verified={analysis['verified']} prediction_error_overall={analysis['prediction_error_summary']['overall']}"
     )

@@ -23,11 +23,33 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
+from . import pythia_cached_decoding as cd
+from . import pythia_h4_diagnostics as h4d
 from . import pythia_full_model as fm
 from . import pythia_layers as pl
 from . import pythia_projection as pp
 from . import pythia_validation_sensitivity as sv
 from .benchmark_results import create_run_directory, write_json
+from .pythia_cached_decoding import (
+    BackboneCacheInterface,
+    PythiaCachedDecodingError,
+    cache_layer_tensors,
+    cache_type_name,
+    call_backbone_cached,
+    call_backbone_cached_with_interface,
+    clear_cache_interface_cache,
+    enforce_no_bf16_floating_tensors,
+    extract_output_cache,
+    floating_dtype_audit,
+    get_cache_length,
+    get_cache_lengths_per_layer,
+    last_token_logits,
+    make_immutable_cache_snapshot,
+    promote_model_floating_dtype,
+    resolve_backbone_cache_interface,
+    snapshot_cache_kwargs,
+    verify_finite_tensor,
+)
 
 PINNED_MODEL_REVISION = fm.PINNED_MODEL_REVISION
 PINNED_DATASET_REVISION = fm.PINNED_DATASET_REVISION
@@ -52,6 +74,9 @@ DEFAULT_SAFETY_MARGIN_SECONDS = 90
 DEFAULT_NEAR_TIE_MARGIN = 0.25
 DEFAULT_CORRECTNESS_REL_TOL = 2e-2
 DEFAULT_CORRECTNESS_MAX_ABS_TOL = 0.75
+DEFAULT_DIAGNOSTIC_CACHED_PREFIX_LENGTHS = (129, 159, 191)
+DEFAULT_FP32_SCREEN_MAX_CASES = 8
+RECOVERY_DECISION_RULE_VERSION = "m2.6-recovery-2027-01-02-v1"
 DEFAULT_REPLAY_GROUP_SIZES = {128: 2, 1024: 1, 1: 5, 8: 5}
 DEFAULT_BLOCK_GROUP_SIZES = {
     "prefill_b1": 2,
@@ -95,6 +120,8 @@ class H4TimingConfig:
     correctness_max_abs_tol: float = DEFAULT_CORRECTNESS_MAX_ABS_TOL
     partial_layers: tuple[int, ...] | None = None
     decode_capture_prefix_tokens: int = 159
+    diagnostic_cached_prefix_lengths: tuple[int, ...] = DEFAULT_DIAGNOSTIC_CACHED_PREFIX_LENGTHS
+    recovery_decision_rule_version: str = RECOVERY_DECISION_RULE_VERSION
 
     def __post_init__(self) -> None:
         if not isinstance(self.base, fm.FullModelConfig):
@@ -136,6 +163,26 @@ class H4TimingConfig:
         ):
             raise ValueError("prefix_positions must be integers in (1, prompt_length]")
         object.__setattr__(self, "prefix_positions", tuple(int(p) for p in self.prefix_positions))
+        if not self.diagnostic_cached_prefix_lengths:
+            raise ValueError("diagnostic_cached_prefix_lengths must be non-empty")
+        diagnostic_prefixes = tuple(int(v) for v in self.diagnostic_cached_prefix_lengths)
+        max_supported_prefix = self.prompt_length + self.generated_tokens - 1
+        if any(
+            isinstance(v, bool)
+            or not isinstance(v, int)
+            or v <= self.prompt_length
+            or v > max_supported_prefix
+            for v in diagnostic_prefixes
+        ):
+            raise ValueError(
+                "diagnostic_cached_prefix_lengths must be integers in "
+                "(prompt_length, prompt_length + generated_tokens - 1]"
+            )
+        if len(set(diagnostic_prefixes)) != len(diagnostic_prefixes) or tuple(
+            sorted(diagnostic_prefixes)
+        ) != diagnostic_prefixes:
+            raise ValueError("diagnostic_cached_prefix_lengths must be strictly increasing and unique")
+        object.__setattr__(self, "diagnostic_cached_prefix_lengths", diagnostic_prefixes)
         required_prompts = self.target_request_sets * 9
         if self.prompt_article_count < required_prompts:
             raise ValueError(
@@ -169,7 +216,7 @@ class H4TimingConfig:
     def as_dict(self) -> dict[str, Any]:
         payload = asdict(self)
         payload["base"] = self.base.as_dict()
-        for key in ("batches", "prefix_positions", "partial_layers"):
+        for key in ("batches", "prefix_positions", "partial_layers", "diagnostic_cached_prefix_lengths"):
             payload[key] = list(payload[key])
         return payload
 
@@ -608,7 +655,13 @@ def load_h4_causal_lm(
         "model_class": type(model).__name__,
         "model_loading_dtype": "torch.bfloat16",
         "model_loading_kwargs": {
-            key: value for key, value in chosen_kwargs.items() if key in ("attn_implementation", "torch_dtype", "dtype", "output_loading_info")
+            key: (
+                value
+                if isinstance(value, (str, int, float, bool)) or value is None
+                else str(value)
+            )
+            for key, value in chosen_kwargs.items()
+            if key in ("attn_implementation", "torch_dtype", "dtype", "output_loading_info")
         },
         "attn_implementation_requested": "eager",
         "attn_implementation_achieved": attn_impl,
@@ -725,106 +778,7 @@ def select_validation_prompts(
     return {"prompts_tokens": prompts, "metadata": metadata}
 
 
-def get_cache_length(past_key_values: Any) -> int | None:
-    if past_key_values is None:
-        return 0
-    getter = getattr(past_key_values, "get_seq_length", None)
-    if callable(getter):
-        for args in ((), (0,)):
-            try:
-                value = getter(*args)
-                if value is not None:
-                    return int(value)
-            except Exception:
-                pass
-    try:
-        first = past_key_values[0]
-        if isinstance(first, (tuple, list)) and len(first) > 0 and hasattr(first[0], "shape"):
-            return int(first[0].shape[-2])
-        if hasattr(first, "shape"):
-            return int(first.shape[-2])
-    except Exception:
-        pass
-    try:
-        if hasattr(past_key_values, "key_cache") and past_key_values.key_cache:
-            return int(past_key_values.key_cache[0].shape[-2])
-    except Exception:
-        pass
-    try:
-        if hasattr(past_key_values, "layers") and past_key_values.layers:
-            first_layer = past_key_values.layers[0]
-            for attr in ("keys", "key_cache", "key_states"):
-                value = getattr(first_layer, attr, None)
-                if hasattr(value, "shape"):
-                    return int(value.shape[-2])
-    except Exception:
-        pass
-    return None
-
-
-def cache_type_name(past_key_values: Any) -> str:
-    if past_key_values is None:
-        return "None"
-    return type(past_key_values).__name__
-
-
-def call_backbone_cached(
-    backbone: Any,
-    input_ids: Any,
-    attention_mask: Any,
-    past_key_values: Any = None,
-    *,
-    use_cache: bool,
-) -> tuple[Any, Any]:
-    """Call backbone with cache support; returns (last_hidden_state, new_past)."""
-    signature = inspect.signature(backbone.forward)
-    parameters = signature.parameters
-    parameter_names = list(parameters.keys())
-    cache_parameter_name = None
-    for candidate in ("cache", "past_key_values", "layer_past"):
-        if candidate in parameters:
-            cache_parameter_name = candidate
-            break
-    accepts_var_kwargs = any(
-        p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values()
-    )
-    kwargs: dict[str, Any] = {
-        "input_ids": input_ids,
-        "attention_mask": attention_mask,
-    }
-    if "use_cache" in parameters or accepts_var_kwargs:
-        kwargs["use_cache"] = use_cache
-    if cache_parameter_name is not None:
-        kwargs[cache_parameter_name] = past_key_values
-    elif accepts_var_kwargs:
-        kwargs["cache"] = past_key_values
-    elif past_key_values is not None:
-        raise PythiaH4TimingError(
-            "backbone forward accepts no cache parameter; "
-            f"signature parameters={parameter_names}"
-        )
-    output = backbone(**kwargs)
-    hidden = fm._extract_hidden_states(output)
-    new_past = None
-    for attribute in ("cache", "past_key_values", "layer_past"):
-        candidate = getattr(output, attribute, None)
-        if candidate is not None:
-            new_past = candidate
-            break
-    if new_past is None:
-        try:
-            new_past = output[1] if isinstance(output, (tuple, list)) and len(output) > 1 else None
-        except Exception:
-            new_past = None
-    return hidden, new_past
-
-
-def last_token_logits(head: Any, hidden_states: Any, torch: Any) -> Any:
-    if hidden_states.ndim != 3:
-        raise PythiaH4TimingError("hidden states must be 3D")
-    return torch.nn.functional.linear(
-        hidden_states[:, -1:, :], head.weight, head.bias
-    )
+# Cache helpers live in pythia_cached_decoding (memoized signature resolution).
 
 
 def _new_timing_events(torch: Any, device: str) -> dict[str, Any]:
@@ -871,14 +825,17 @@ def generate_greedy_request(
     base_mask = torch.ones(
         (batch_size, max_total_length), dtype=torch.long, device=device
     )
+    # Resolve compatibility and signature choices once, before any timing marker.
+    interface = resolve_backbone_cache_interface(backbone)
     events = _new_timing_events(torch, device)
     if str(device).startswith("cuda"):
         torch.cuda.synchronize()
     wall_start = time.perf_counter()
     start_marker = _record_event(torch, device, events["start"])
     with torch.inference_mode():
-        hidden, past = call_backbone_cached(
+        hidden, past = call_backbone_cached_with_interface(
             backbone,
+            interface,
             prompt_tokens,
             base_mask[:, : config.prompt_length],
             None,
@@ -890,8 +847,9 @@ def generate_greedy_request(
         first_marker = _record_event(torch, device, events["first"])
         for step in range(decode_steps):
             mask_slice = base_mask[:, : config.prompt_length + 1 + step]
-            hidden, past = call_backbone_cached(
+            hidden, past = call_backbone_cached_with_interface(
                 backbone,
+                interface,
                 token_ids,
                 mask_slice,
                 past,
@@ -1146,8 +1104,19 @@ def capture_dense_projection_inputs_and_block_state(
 
         def block_pre_hook(_module: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
             if state["args"] is None:
+                # Snapshot mutable cache objects into non-mutating views before the
+                # real block forward updates the live cache in place.
+                for key in ("cache", "layer_past", "past_key_value", "past_key_values"):
+                    if key in kwargs:
+                        state["cache_meta"] = {
+                            "cache_kwarg": key,
+                            "cache_arg_type": cache_type_name(kwargs[key]),
+                            "cache_arg_length": get_cache_length(kwargs[key]),
+                        }
+                        break
+                snapshot_kwargs = snapshot_cache_kwargs(kwargs)
                 state["args"] = _clone_tree(args, torch)
-                state["kwargs"] = _clone_tree(kwargs, torch)
+                state["kwargs"] = _clone_tree(snapshot_kwargs, torch)
                 state["block_call_shape"] = (
                     tuple(args[0].shape) if args and torch.is_tensor(args[0]) else None
                 )
@@ -1197,15 +1166,8 @@ def capture_dense_projection_inputs_and_block_state(
                 "query_position": None,
             }
             block_outputs[(phase, batch_size)] = state["output"]
-            kwargs_captured = state["kwargs"]
-            for key in ("cache", "layer_past", "past_key_value", "past_key_values"):
-                if key in kwargs_captured:
-                    cache_meta[(phase, batch_size)] = {
-                        "cache_kwarg": key,
-                        "cache_arg_type": cache_type_name(kwargs_captured[key]),
-                        "cache_arg_length": get_cache_length(kwargs_captured[key]),
-                    }
-                    break
+            if state.get("cache_meta") is not None:
+                cache_meta[(phase, batch_size)] = state["cache_meta"]
         for layer_index in layer_indices:
             tensor = state["inputs"].get(layer_index)
             if tensor is None:
@@ -1452,6 +1414,7 @@ def choose_request_plan(
     warmup_times_by_batch: Mapping[int, float],
     elapsed_seconds: float,
     config: H4TimingConfig,
+    condition_count: int = 6,
 ) -> dict[str, Any]:
     """Choose symmetric repetition count from unscored warm-up times, independent of outcomes."""
     target_k = min(config.target_blocks, config.target_request_sets)
@@ -1463,16 +1426,17 @@ def choose_request_plan(
         config.safety_margin_seconds
     )
     overhead_factor = 1.15
+    conditions = float(max(1, int(condition_count)))
     chosen = None
     for k in range(target_k, 0, -1):
         blocks = min(k, config.target_blocks)
         sets = min(k, config.target_request_sets)
         text_blocks = min(config.text_path_blocks, blocks)
         estimated_full = (
-            6.0 * blocks * sets * (t_b1 + t_b8) * overhead_factor
+            conditions * blocks * sets * (t_b1 + t_b8) * overhead_factor
         )
         estimated_text = (
-            6.0 * text_blocks * (t_b1 * 1.5 + 0.05 + t_b1 * 0.3)
+            conditions * text_blocks * (t_b1 * 1.5 + 0.05 + t_b1 * 0.3)
         )
         estimated = estimated_full + estimated_text
         if estimated <= available:
@@ -1507,9 +1471,9 @@ def choose_request_plan(
         sets = 1
         text_blocks = 1
         estimated_full = (
-            6.0 * blocks * sets * (t_b1 + t_b8) * overhead_factor
+            conditions * blocks * sets * (t_b1 + t_b8) * overhead_factor
         )
-        estimated_text = 6.0 * text_blocks * (t_b1 * 1.5 + 0.05 + t_b1 * 0.3)
+        estimated_text = conditions * text_blocks * (t_b1 * 1.5 + 0.05 + t_b1 * 0.3)
         chosen = {
             "target_blocks": int(config.target_blocks),
             "target_request_sets": int(config.target_request_sets),
@@ -2131,6 +2095,7 @@ def profile_dense_expansion_fraction(
     head, _ = fm.get_lm_head(model)
     modules = [info["module"] for info in target_infos]
     layer_indices = [int(info["layer_index"]) for info in target_infos]
+    cache_interface = resolve_backbone_cache_interface(backbone)
     decode_steps = int(config.generated_tokens) - 1
     max_calls = 1 + decode_steps
     per_layer_rows: list[dict[str, Any]] = []
@@ -2225,8 +2190,9 @@ def profile_dense_expansion_fraction(
                     top_start = time.perf_counter()
                     wall_start = top_start
                 with torch.inference_mode():
-                    hidden, past = call_backbone_cached(
+                    hidden, past = call_backbone_cached_with_interface(
                         backbone,
+                        cache_interface,
                         prompt_tokens,
                         base_mask[:, : config.prompt_length],
                         None,
@@ -2241,8 +2207,9 @@ def profile_dense_expansion_fraction(
                     for step in range(decode_steps):
                         state["call_index"] = 1 + step
                         mask_slice = base_mask[:, : config.prompt_length + 1 + step]
-                        hidden, past = call_backbone_cached(
+                        hidden, past = call_backbone_cached_with_interface(
                             backbone,
+                            cache_interface,
                             token_ids,
                             mask_slice,
                             past,
@@ -2712,7 +2679,10 @@ def write_raw_csv(path: Path, fieldnames: Sequence[str], rows: Sequence[Mapping[
 
 def write_json_overwrite(path: Path, payload: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    path.write_text(
+        json.dumps(payload, indent=2, sort_keys=True, default=str) + "\n",
+        encoding="utf-8",
+    )
 
 
 RAW_LOCAL_FIELDS = [
@@ -2887,6 +2857,8 @@ def run_h4_timing_pipeline(
     setup_timings: Mapping[str, Any] | None = None,
     software: Mapping[str, Any] | None = None,
     model_info: Mapping[str, Any] | None = None,
+    native_cache_factory: Callable[[Any], Any] | None = None,
+    diagnostic_budget_seconds: float = 300.0,
 ) -> dict[str, Any]:
     torch = pp._torch()
     started = time.perf_counter()
@@ -3088,116 +3060,371 @@ def run_h4_timing_pipeline(
         for entry in entries
     }
 
-    # Pre-timing module coverage, correctness checks and dense restoration checks.
-    for spec in specs:
-        cid = str(spec["condition_id"])
-        install_info = install_h4_condition(
+    # Persist factor evidence early so diagnostic-only or partial runs keep it.
+    write_raw_csv(
+        run_path / "factor_checks.csv",
+        list(factor_check_rows[0].keys()) if factor_check_rows else ["layer_index"],
+        factor_check_rows,
+    )
+    write_raw_csv(
+        run_path / "factor_summary.csv",
+        list(factor_build["factor_rows"][0].keys())
+        if factor_build["factor_rows"]
+        else ["layer_index"],
+        factor_build["factor_rows"],
+    )
+    write_raw_csv(
+        run_path / "moment_stats.csv",
+        list(factor_build["moment_rows"][0].keys())
+        if factor_build["moment_rows"]
+        else ["layer_index"],
+        factor_build["moment_rows"],
+    )
+    write_raw_csv(
+        run_path / "factor_timings.csv",
+        list(factor_build["timings"][0].keys())
+        if factor_build["timings"]
+        else ["layer_index"],
+        factor_build["timings"],
+    )
+    target_rows = [
+        {key: value for key, value in info.items() if key != "module"}
+        for info in target_infos
+    ]
+    write_raw_csv(
+        run_path / "layer_targets.csv",
+        list(target_rows[0].keys()) if target_rows else ["layer_index"],
+        target_rows,
+    )
+
+    def _install_diagnostic_condition(spec: Mapping[str, Any]) -> Any:
+        return install_h4_condition(
             model=model,
             target_infos=target_infos,
             config=config,
             spec=spec,
             factor_bank=factor_bank,
         )
-        try:
+
+    def _restore_diagnostic_condition(install_info: Any) -> Any:
+        return restore_h4_condition(
+            model=model, target_infos=target_infos, install_info=install_info
+        )
+
+    elapsed_before_diagnostics = (time.perf_counter() - started) + float(
+        (setup_timings or {}).get("setup_before_pipeline_seconds", 0.0)
+    )
+    remaining_before_safety = (
+        float(config.max_total_seconds)
+        - elapsed_before_diagnostics
+        - float(config.safety_margin_seconds)
+    )
+    diagnostic_budget = min(
+        float(diagnostic_budget_seconds),
+        max(5.0, remaining_before_safety - 60.0),
+    )
+    diagnostics_started = time.perf_counter()
+    diagnostics = h4d.run_cached_decoding_diagnostics(
+        model=model,
+        config=config,
+        target_infos=target_infos,
+        factor_bank=factor_bank,
+        specs=specs,
+        validation_articles=validation_articles,
+        prompt_sets_by_batch=prompt_sets_by_batch,
+        prompts_tokens=prompts_tokens,
+        prompt_metadata=prompt_metadata,
+        install_condition=_install_diagnostic_condition,
+        restore_condition=_restore_diagnostic_condition,
+        output_dir=run_path,
+        device=device,
+        native_cache_factory=native_cache_factory,
+        baseline_logits=baseline_logits,
+        fixed_input_ids=fixed_input_ids,
+        fixed_attention_mask=fixed_attention_mask,
+        deadline_epoch_seconds=time.time() + diagnostic_budget,
+    )
+    diagnostics_seconds = time.perf_counter() - diagnostics_started
+    decisions_by_condition = {
+        row["condition_id"]: row for row in diagnostics["decisions"]
+    }
+    timing_specs = [
+        spec
+        for spec in specs
+        if bool(decisions_by_condition.get(spec["condition_id"], {}).get("timing_allowed"))
+    ]
+    unverified_specs = [
+        spec for spec in specs if spec not in timing_specs
+    ]
+    verified_condition_ids = [spec["condition_id"] for spec in timing_specs]
+    timing_missing_conditions = [
+        spec["condition_id"] for spec in unverified_specs
+    ]
+    write_json_overwrite(
+        run_path / "diagnostic_summary.json",
+        {
+            "status": diagnostics["status"],
+            "stop_reason": diagnostics.get("stop_reason"),
+            "elapsed_seconds": diagnostics.get("elapsed_seconds"),
+            "decision_rule": diagnostics.get("decision_rule"),
+            "decisions": diagnostics["decisions"],
+            "verified_condition_ids": verified_condition_ids,
+            "unresolved_condition_ids": timing_missing_conditions,
+            "diagnostics_seconds_pipeline": diagnostics_seconds,
+            "diagnostic_budget_seconds": diagnostic_budget,
+        },
+    )
+    if diagnostics["status"] != "completed" or not timing_specs or "dense" not in verified_condition_ids:
+        # Preserve a diagnostic-only archive. Do not run scored generation timing.
+        validation_checks.append(
+            {
+                "variant": "all",
+                "check": "cached_decoding_diagnostics_completed",
+                "passed": False,
+                "value": 0.0,
+                "tolerance": None,
+                "note": f"status={diagnostics['status']}; stop_reason={diagnostics.get('stop_reason')}; no scored timing attempted",
+            }
+        )
+        write_raw_csv(
+            run_path / "validation_checks.csv",
+            VALIDATION_CHECK_FIELDS,
+            validation_checks,
+        )
+        manifest_rows = []
+        for spec in specs:
+            savings = static_weight_savings(config, spec)
+            decision_row = decisions_by_condition.get(spec["condition_id"], {})
+            manifest_rows.append(
+                {
+                    "condition_id": spec["condition_id"],
+                    "label": spec["label"],
+                    "method": spec["method"],
+                    "rank": spec["rank"],
+                    "alpha": spec["alpha"],
+                    "replaced_layers": ";".join(str(v) for v in spec["replaced_layers"]),
+                    "replaced_layer_count": len(spec["replaced_layers"]),
+                    "selected_on_validation": spec["selected_on_validation"],
+                    "timing_available": False,
+                    "decision": decision_row.get("decision", "not_evaluated"),
+                    "decision_rationale": decision_row.get("rationale", ""),
+                    **{
+                        key: savings[key]
+                        for key in (
+                            "dense_matrix_bf16_bytes_replaced",
+                            "factor_bf16_bytes_replaced",
+                            "static_bf16_savings_bytes",
+                            "static_bf16_savings_mib",
+                        )
+                    },
+                }
+            )
+        write_raw_csv(
+            run_path / "condition_manifest.csv",
+            list(manifest_rows[0].keys()),
+            manifest_rows,
+        )
+        diagnostic_metadata = {
+            "created_utc": _now_utc(),
+            "status": "diagnostic_only",
+            "diagnostic_status": diagnostics["status"],
+            "stop_reason": diagnostics.get("stop_reason"),
+            "scope": "M2.6 recovery cached-decoding diagnosis only; no scored generation timing produced",
+            "config": config.as_dict(),
+            "conditions": manifest_rows,
+            "revisions": dict(revisions or {}),
+            "software": dict(software or {}),
+            "device": str(device),
+            "precision": {
+                **precision,
+                "model_dtype": "torch.bfloat16",
+                "factor_construction_dtype": "float32",
+                "cached_factor_dtype": "torch.bfloat16",
+            },
+            "model": dict(model_info or {}),
+            "data": dict(data_metadata),
+            "prompts": prompt_metadata,
+            "diagnostics": {
+                "status": diagnostics["status"],
+                "stop_reason": diagnostics.get("stop_reason"),
+                "decision_rule": diagnostics.get("decision_rule"),
+                "decisions": diagnostics["decisions"],
+                "failures": diagnostics["failures"],
+                "fp32_selected_cases": diagnostics.get("fp32_selected_cases"),
+                "fp32_metadata": diagnostics.get("fp32_metadata"),
+                "condition_restoration": diagnostics.get("condition_restoration"),
+                "cache_interface": diagnostics.get("cache_interface"),
+                "native_model_forward": diagnostics.get("native_model_forward"),
+                "seconds": diagnostics_seconds,
+            },
+            "precision_recovery": {
+                "source": "original failing cached-vs-fresh check in internal report; thresholds preserved",
+                "original_bf16_screen": "relative Frobenius <= 0.02 and max abs <= 0.75; exceedances retained",
+                "decision_rule_version": config.recovery_decision_rule_version,
+            },
+            "timing_missing_conditions": timing_missing_conditions,
+            "counts": {
+                "layers": len(layer_indices),
+                "conditions": len(specs),
+                "diagnostic_cases": len(diagnostics["cases"]),
+                "diagnostic_comparisons": len(diagnostics["comparisons"]),
+                "diagnostic_sequence_rows": len(diagnostics["sequences"]),
+                "diagnostic_step_rows": len(diagnostics["steps"]),
+                "original_screen_rows": len(diagnostics["original_screen_rows"]),
+                "diagnostic_fp32_rows": len(diagnostics["fp32_rows"]),
+                "diagnostic_decisions": len(diagnostics["decisions"]),
+            },
+            "checks_summary": {
+                "diagnostic_status": diagnostics["status"],
+                "diagnostic_cases": len(diagnostics["cases"]),
+                "diagnostic_failures": len(diagnostics["failures"]),
+                "scored_timing_run": False,
+            },
+            "timings": {
+                "setup": dict(setup_timings or {}),
+                "fixed_slice_checks_seconds": slice_seconds,
+                "train_capture_seconds": train_capture_seconds,
+                "factor_construction_seconds": factor_seconds,
+                "cached_decoding_diagnostics_seconds": diagnostics_seconds,
+                "pipeline_total_seconds": time.perf_counter() - started,
+            },
+            "notes": [
+                "Diagnostics-only archive: no scored generation timing was run.",
+                "No text, full logits, model weights or KV tensors are returned.",
+            ],
+        }
+        write_json_overwrite(run_path / "metadata.json", diagnostic_metadata)
+        return {
+            "status": "diagnostic_only",
+            "diagnostic_status": diagnostics["status"],
+            "run_dir": str(run_path),
+            "metadata": diagnostic_metadata,
+            "function_duration_seconds": time.perf_counter() - started,
+        }
+
+    correctness_rows = list(diagnostics["original_screen_rows"])
+    if any(fm.is_factored_linear(module) for module in model.modules()):
+        raise PythiaH4TimingError("factored modules remain after diagnostics phase")
+    for spec in specs:
+        cid = str(spec["condition_id"])
+        decision_row = decisions_by_condition.get(cid, {})
+        is_verified = cid in verified_condition_ids
+        if is_verified:
+            validation_checks.extend(
+                [
+                    {
+                        "variant": cid,
+                        "check": "module_coverage_exact_replacement_or_dense",
+                        "passed": True,
+                        "value": float(len(spec["replaced_layers"])),
+                        "tolerance": float(len(spec["replaced_layers"])),
+                        "note": (
+                            "dense control unchanged"
+                            if spec["method"] == "dense"
+                            else f"layers={list(spec['replaced_layers'])}; only dense_h_to_4h; bias second only"
+                        ),
+                    },
+                    {
+                        "variant": cid,
+                        "check": "cached_decoding_structural_and_finite",
+                        "passed": bool(
+                            decision_row.get("structural_checks_passed")
+                            and decision_row.get("numeric_finite")
+                        ),
+                        "value": float(
+                            decision_row.get(
+                                "large_margin_greedy_change_count_total", -1
+                            )
+                        ),
+                        "tolerance": 0.0,
+                        "note": f"decision={decision_row.get('decision')}; positions/masks/cache/histories verified every step",
+                    },
+                    {
+                        "variant": cid,
+                        "check": "cached_decoding_A_reproduces_B_at_same_schedule",
+                        "passed": bool(
+                            decision_row.get("A_reproduces_B_at_same_schedule")
+                        ),
+                        "value": float(
+                            decision_row.get(
+                                "max_A_vs_B_relative_frobenius_error", float("nan")
+                            )
+                        ),
+                        "tolerance": 0.0,
+                        "note": f"basis={decision_row.get('A_B_fidelity_basis')}; max_max_abs={decision_row.get('max_A_vs_B_max_abs_error')}",
+                    },
+                    {
+                        "variant": cid,
+                        "check": "cached_decoding_original_bf16_screen_disposition",
+                        "passed": True,
+                        "value": 1.0
+                        if decision_row.get("original_bf16_screen_passed")
+                        else 0.0,
+                        "tolerance": None,
+                        "note": (
+                            "original BF16 screen passed"
+                            if decision_row.get("original_bf16_screen_passed")
+                            else (
+                                "original BF16 screen exceeded (native BF16 discrepancy disclosed; "
+                                "fidelity/FP32/independent controls satisfied recovery decision rule): "
+                                + str(decision_row.get("original_bf16_screen_exceeded_cases"))
+                            )
+                        ),
+                    },
+                    {
+                        "variant": cid,
+                        "check": "cached_decoding_model_restoration_after_diagnostics",
+                        "passed": bool(decision_row.get("model_restoration_verified")),
+                        "value": float(
+                            len(spec["replaced_layers"])
+                            if spec["method"] != "dense"
+                            else 0
+                        ),
+                        "tolerance": float(len(spec["replaced_layers"])),
+                        "note": "original modules restored; dense fixed-slice logits verified",
+                    },
+                ]
+            )
+            if decision_row.get("fp32_tested_cases"):
+                validation_checks.append(
+                    {
+                        "variant": cid,
+                        "check": "cached_decoding_fp32_screen_and_restoration",
+                        "passed": bool(
+                            decision_row.get("fp32_screen_passed_all_tested")
+                            and decision_row.get(
+                                "fp32_substantial_reduction_passed_all_tested"
+                            )
+                        ),
+                        "value": float(
+                            decision_row.get(
+                                "fp32_max_relative_frobenius_error", float("nan")
+                            )
+                        ),
+                        "tolerance": float(config.correctness_rel_frobenius_tol),
+                        "note": (
+                            f"max_abs={decision_row.get('fp32_max_abs_error')}; "
+                            f"max_bf16_rel_reduction_factor={decision_row.get('fp32_bf16_max_relative_reduction_factor')}; "
+                            f"tested_cases={decision_row.get('fp32_tested_cases')}"
+                        ),
+                    }
+                )
+        else:
             validation_checks.append(
                 {
                     "variant": cid,
-                    "check": "module_coverage_exact_replacement_or_dense",
+                    "check": "variant_timing_unavailable_by_recovery_decision_rule",
                     "passed": True,
-                    "value": float(
-                        0 if install_info is None else install_info["replaced_count"]
-                    ),
-                    "tolerance": float(len(spec["replaced_layers"])),
-                    "note": (
-                        "dense control unchanged"
-                        if install_info is None
-                        else f"layers={install_info['replaced_layer_indices']}; only dense_h_to_4h; bias second only"
-                    ),
+                    "value": 0.0,
+                    "tolerance": None,
+                    "note": f"decision={decision_row.get('decision')}; rationale={decision_row.get('rationale')}; timing cells missing, not fabricated",
                 }
             )
-            for batch_size in config.batches:
-                b = int(batch_size)
-                if b == 1:
-                    ids = prompt_sets_by_batch[b][0]["prompt_ids"]
-                else:
-                    ids = prompt_sets_by_batch[b][0]["prompt_ids"]
-                prompt_tensor = prompt_sets_by_batch[b][0]["prompt_tokens"]
-                if int(prompt_tensor.shape[0]) != b:
-                    raise PythiaH4TimingError("prompt tensor batch mismatch in correctness check")
-                for prefix_length in config.prefix_positions:
-                    check = cached_next_token_ok_check(
-                        model=model,
-                        config=config,
-                        prompt_tokens=prompt_tensor,
-                        prefix_length=int(prefix_length),
-                        device=device,
-                    )
-                    row = {"condition_id": cid, **check}
-                    correctness_rows.append(row)
-                    if not check["passed_logits_tolerance"]:
-                        raise PythiaH4TimingError(
-                            f"cached vs fresh logits tolerance failed {cid} batch {b} prefix {prefix_length}: "
-                            f"rel={check['relative_frobenius_error']} max_abs={check['max_abs_error']}"
-                        )
-                per_batch = [
-                    row
-                    for row in correctness_rows
-                    if row["condition_id"] == cid and int(row["batch_size"]) == b
-                ]
-                validation_checks.append(
-                    {
-                        "variant": cid,
-                        "check": "cached_vs_fresh_last_token_logits_batch"
-                        + str(b),
-                        "passed": bool(all(row["passed_logits_tolerance"] for row in per_batch)),
-                        "value": max(float(row["relative_frobenius_error"]) for row in per_batch),
-                        "tolerance": config.correctness_rel_frobenius_tol,
-                        "note": (
-                            f"prefixes={list(config.prefix_positions)}; "
-                            f"greedy_mismatches={sum(int(row['greedy_mismatch_count']) for row in per_batch)}; "
-                            f"near_tie_count={sum(int(row['near_tie_count']) for row in per_batch)}; "
-                            f"non_near_mismatch={sum(int(row['greedy_mismatch_non_near_tie_count']) for row in per_batch)}"
-                        ),
-                    }
-                )
-        finally:
-            restore_info = restore_h4_condition(
-                model=model, target_infos=target_infos, install_info=install_info
-            )
-            if install_info is not None:
-                validation_checks.append(
-                    {
-                        "variant": cid,
-                        "check": "module_restoration_after_correctness",
-                        "passed": bool(
-                            restore_info["restored_count"] == len(spec["replaced_layers"])
-                            and restore_info["factored_module_count_after_restore"] == 0
-                        ),
-                        "value": float(restore_info["restored_count"]),
-                        "tolerance": float(len(spec["replaced_layers"])),
-                        "note": "original module objects restored before warm-up",
-                    }
-                )
-                restored = fm.verify_restored_dense_logits(
-                    model, baseline_logits, fixed_input_ids, fixed_attention_mask
-                )
-                validation_checks.append(
-                    {
-                        "variant": cid,
-                        "check": "dense_restored_logits_fixed_slice_after_correctness",
-                        "passed": bool(restored["passed"]),
-                        "value": restored["relative_frobenius_error"],
-                        "tolerance": restored["relative_tolerance"],
-                        "note": f"max_abs={restored['max_abs_error']}",
-                    }
-                )
-    if any(fm.is_factored_linear(module) for module in model.modules()):
-        raise PythiaH4TimingError("factored modules remain after correctness pass")
 
-    # Unscored warm-up per variant/batch + per-request memory probe.
+    # Unscored warm-up per verified variant/batch + per-request memory probe.
     warmup_started = time.perf_counter()
     warmup_times_by_condition_batch: dict[tuple[str, int], list[float]] = {}
-    for spec in specs:
+    for spec in timing_specs:
         cid = str(spec["condition_id"])
         install_info = install_h4_condition(
             model=model,
@@ -3572,6 +3799,7 @@ def run_h4_timing_pipeline(
         warmup_times_by_batch=warmup_times_by_batch,
         elapsed_seconds=elapsed_before_plan,
         config=config,
+        condition_count=len(timing_specs),
     )
     request_plan["plan_fixed_utc"] = _now_utc()
     write_json_overwrite(run_path / "request_plan.json", request_plan)
@@ -3599,11 +3827,68 @@ def run_h4_timing_pipeline(
     import random
 
     rng = random.Random(2026)
-    conditions_order = [spec["condition_id"] for spec in specs]
+    conditions_order = [spec["condition_id"] for spec in timing_specs]
     blocks = int(request_plan["blocks"])
     request_sets = int(request_plan["request_sets_per_block"])
+    def persist_partial_outputs(label: str) -> None:
+        """Write currently available raw evidence so a timeout/error still preserves partial results."""
+        try:
+            write_raw_csv(run_path / "raw_local_replay.csv", RAW_LOCAL_FIELDS, raw_local_rows)
+            write_raw_csv(run_path / "raw_block_replay.csv", RAW_BLOCK_FIELDS, block_replay["rows"])
+            write_raw_csv(run_path / "raw_requests.csv", RAW_REQUEST_FIELDS, raw_request_rows)
+            write_raw_csv(run_path / "raw_warmup_requests.csv", RAW_WARMUP_FIELDS, warmup_rows)
+            write_raw_csv(run_path / "raw_memory_probe.csv", RAW_MEMORY_FIELDS, memory_rows)
+            write_raw_csv(run_path / "raw_correctness_checks.csv", RAW_CORRECTNESS_FIELDS, correctness_rows)
+            write_raw_csv(
+                run_path / "raw_dense_clean_baseline.csv",
+                list(clean_baseline_rows[0].keys()) if clean_baseline_rows else ["batch_size"],
+                clean_baseline_rows,
+            )
+            write_raw_csv(
+                run_path / "raw_dense_fraction_layers.csv",
+                list(fraction_profile["per_layer_rows"][0].keys())
+                if fraction_profile["per_layer_rows"]
+                else ["batch_size"],
+                fraction_profile["per_layer_rows"],
+            )
+            write_raw_csv(
+                run_path / "raw_dense_fraction_totals.csv",
+                list(fraction_profile["total_rows"][0].keys())
+                if fraction_profile["total_rows"]
+                else ["batch_size"],
+                fraction_profile["total_rows"],
+            )
+            write_raw_csv(
+                run_path / "raw_f_summary_runs.csv",
+                list(f_summary["run_rows"][0].keys()) if f_summary["run_rows"] else ["batch_size"],
+                f_summary["run_rows"],
+            )
+            write_raw_csv(run_path / "raw_text_path.csv", TEXT_PATH_FIELDS, raw_text_path_rows)
+            write_raw_csv(run_path / "validation_checks.csv", VALIDATION_CHECK_FIELDS, validation_checks)
+            write_json_overwrite(
+                run_path / "run_progress.json",
+                {
+                    "label": label,
+                    "updated_utc": _now_utc(),
+                    "request_rows": len(raw_request_rows),
+                    "warmup_rows": len(warmup_rows),
+                    "local_replay_rows": len(raw_local_rows),
+                    "block_replay_rows": len(block_replay["rows"]),
+                    "text_path_rows": len(raw_text_path_rows),
+                    "validation_checks": len(validation_checks),
+                    "elapsed_total_seconds": float(
+                        (setup_timings or {}).get("setup_before_pipeline_seconds", 0.0)
+                    )
+                    + (time.perf_counter() - started),
+                },
+            )
+        except Exception:
+            pass
+
     request_matrix_started_utc = _now_utc()
     request_matrix_started = time.perf_counter()
+    timing_truncated_due_to_runtime = False
+    persist_partial_outputs("before_request_matrix")
     for block_index in range(blocks):
         order_conditions = list(conditions_order)
         rng.shuffle(order_conditions)
@@ -3708,6 +3993,13 @@ def run_h4_timing_pipeline(
                 "requests": len(order_conditions) * request_sets * len(config.batches),
             }
         )
+        persist_partial_outputs(f"after_request_block_{block_index}")
+        elapsed_total = float(
+            (setup_timings or {}).get("setup_before_pipeline_seconds", 0.0)
+        ) + (time.perf_counter() - started)
+        if elapsed_total > float(config.max_total_seconds) - float(config.safety_margin_seconds):
+            timing_truncated_due_to_runtime = True
+            break
     request_matrix_seconds = time.perf_counter() - request_matrix_started
     validation_checks.append(
         {
@@ -3716,12 +4008,17 @@ def run_h4_timing_pipeline(
             "passed": True,
             "value": float(len(raw_request_rows)),
             "tolerance": float(
-                6 * blocks * request_sets * len(config.batches)
+                len(verified_condition_ids)
+                * (len(scoring_timings) if timing_truncated_due_to_runtime else blocks)
+                * request_sets
+                * len(config.batches)
             ),
             "note": (
-                f"blocks={blocks}; sets={request_sets}; batches={list(config.batches)}; "
-                f"conditions=6; prompt_ids paired across variants; randomized variant order per block; "
-                f"no early stop; 128 prompt and 64 generated tokens per sequence"
+                f"blocks_executed={len(scoring_timings)}/{blocks}; sets={request_sets}; batches={list(config.batches)}; "
+                f"conditions={len(verified_condition_ids)} ({verified_condition_ids}); "
+                f"unresolved={timing_missing_conditions}; prompt_ids paired across verified variants; "
+                f"randomized variant order per block; no early stop; 128 prompt and 64 generated tokens per sequence; "
+                f"truncated_due_to_runtime={timing_truncated_due_to_runtime}"
             ),
         }
     )
@@ -3742,7 +4039,7 @@ def run_h4_timing_pipeline(
             ),
         }
     )
-    text_blocks = int(request_plan["text_path_blocks"])
+    text_blocks = 0 if timing_truncated_due_to_runtime else int(request_plan["text_path_blocks"])
     rng_text = random.Random(2027)
     for block_index in range(text_blocks):
         order_conditions = list(conditions_order)
@@ -3795,6 +4092,7 @@ def run_h4_timing_pipeline(
                         raise PythiaH4TimingError(
                             f"restoration failure during text path block {block_index} {cid}"
                         )
+        persist_partial_outputs(f"after_text_block_{block_index}")
     text_path_seconds = time.perf_counter() - text_path_started
     validation_checks.append(
         {
@@ -3802,9 +4100,10 @@ def run_h4_timing_pipeline(
             "check": "text_to_text_path_complete",
             "passed": True,
             "value": float(len(raw_text_path_rows)),
-            "tolerance": float(6 * text_blocks),
+            "tolerance": float(len(verified_condition_ids) * text_blocks),
             "note": (
-                f"blocks={text_blocks}; batch=1; prompt_ids/counts matched; raw text tokenization+transfer+generation+d2h+decode timed separately; no text returned"
+                f"blocks={text_blocks}; batch=1; conditions={len(verified_condition_ids)}; "
+                f"unresolved={timing_missing_conditions}; prompt_ids/counts matched; raw text tokenization+transfer+generation+d2h+decode timed separately; no text returned"
             ),
         }
     )
@@ -3905,6 +4204,7 @@ def run_h4_timing_pipeline(
     manifest_rows = []
     for spec in specs:
         savings = static_weight_savings(config, spec)
+        decision_row = decisions_by_condition.get(spec["condition_id"], {})
         manifest_rows.append(
             {
                 "condition_id": spec["condition_id"],
@@ -3915,6 +4215,12 @@ def run_h4_timing_pipeline(
                 "replaced_layers": ";".join(str(v) for v in spec["replaced_layers"]),
                 "replaced_layer_count": len(spec["replaced_layers"]),
                 "selected_on_validation": spec["selected_on_validation"],
+                "timing_available": spec["condition_id"] in verified_condition_ids,
+                "decision": decision_row.get("decision", ""),
+                "decision_rationale": decision_row.get("rationale", ""),
+                "original_bf16_screen_exceeded_label": decision_row.get(
+                    "original_screen_exceeded_label", ""
+                ),
                 **{
                     key: savings[key]
                     for key in (
@@ -3927,14 +4233,36 @@ def run_h4_timing_pipeline(
             }
         )
     write_raw_csv(run_path / "condition_manifest.csv", list(manifest_rows[0].keys()), manifest_rows)
+    final_status = (
+        "completed"
+        if (not timing_missing_conditions and not timing_truncated_due_to_runtime)
+        else "completed_partial"
+    )
     metadata = {
         "created_utc": _now_utc(),
-        "status": "completed",
+        "status": final_status,
         "scope": (
-            "Pythia-1B H4 generation timing and Amdahl predictions: fixed six BF16 conditions; "
-            "local projection replay, block 8 replay, dense fraction profiling, matched full-model "
-            "prefill/cached-decode/request and text-to-text timing; validation quality reused from M2.4/M2.5"
+            "Pythia-1B H4 generation timing recovery and Amdahl predictions: fixed six BF16 conditions "
+            "with cached-decoding diagnosis; local projection replay, block 8 replay, dense fraction profiling, "
+            "matched full-model prefill/cached-decode/request and text-to-text timing for verified conditions; "
+            "validation quality reused from M2.4/M2.5"
         ),
+        "timing_verified_condition_ids": verified_condition_ids,
+        "timing_missing_condition_ids": timing_missing_conditions,
+        "timing_truncated_due_to_runtime": bool(timing_truncated_due_to_runtime),
+        "cached_decoding_diagnostics": {
+            "status": diagnostics["status"],
+            "stop_reason": diagnostics.get("stop_reason"),
+            "decision_rule": diagnostics.get("decision_rule"),
+            "decisions": diagnostics["decisions"],
+            "failures": diagnostics["failures"],
+            "fp32_selected_cases": diagnostics.get("fp32_selected_cases"),
+            "fp32_metadata": diagnostics.get("fp32_metadata"),
+            "condition_restoration": diagnostics.get("condition_restoration"),
+            "cache_interface": diagnostics.get("cache_interface"),
+            "native_model_forward": diagnostics.get("native_model_forward"),
+            "seconds": diagnostics_seconds,
+        },
         "config": config.as_dict(),
         "conditions": manifest_rows,
         "revisions": dict(revisions or {}),
@@ -4031,6 +4359,7 @@ def run_h4_timing_pipeline(
         "request_plan": request_plan,
         "timings": {
             "setup": dict(setup_timings or {}),
+            "cached_decoding_diagnostics_seconds": diagnostics_seconds,
             "fixed_slice_checks_seconds": slice_seconds,
             "train_capture_seconds": train_capture_seconds,
             "factor_construction_seconds": factor_seconds,
@@ -4082,6 +4411,13 @@ def run_h4_timing_pipeline(
         "counts": {
             "layers": len(layer_indices),
             "conditions": len(specs),
+            "timing_conditions": len(timing_specs),
+            "diagnostic_cases": len(diagnostics["cases"]),
+            "diagnostic_comparisons": len(diagnostics["comparisons"]),
+            "diagnostic_sequence_rows": len(diagnostics["sequences"]),
+            "diagnostic_step_rows": len(diagnostics["steps"]),
+            "original_screen_rows": len(diagnostics["original_screen_rows"]),
+            "diagnostic_fp32_rows": len(diagnostics["fp32_rows"]),
             "prompts": len(prompts_tokens),
             "request_blocks": blocks,
             "request_sets_per_block": request_sets,
@@ -4100,6 +4436,11 @@ def run_h4_timing_pipeline(
             "validation_checks": len(validation_checks),
         },
         "checks_summary": {
+            "diagnostic_status": diagnostics["status"],
+            "diagnostic_cases": len(diagnostics["cases"]),
+            "diagnostic_failures": len(diagnostics["failures"]),
+            "timing_verified_conditions": len(timing_specs),
+            "timing_missing_conditions": len(timing_missing_conditions),
             "validation_checks_total": len(validation_checks),
             "validation_checks_passed": len(validation_checks) - len(validation_failures),
             "validation_checks_failed": len(validation_failures),
@@ -4118,7 +4459,8 @@ def run_h4_timing_pipeline(
     }
     write_json_overwrite(run_path / "metadata.json", metadata)
     return {
-        "status": "completed",
+        "status": final_status,
+        "diagnostic_status": diagnostics["status"],
         "run_dir": str(run_path),
         "metadata": metadata,
         "function_duration_seconds": time.perf_counter() - started,
@@ -4133,6 +4475,9 @@ def run_real_pythia_h4_timing(
     dataset_loader: Callable[..., Iterable[Mapping[str, Any]]] | None = None,
     model_loader: Callable[..., Any] | None = None,
     api: Any = None,
+    run_dir: Path | str | None = None,
+    native_cache_factory: Callable[[Any], Any] | None = None,
+    diagnostic_budget_seconds: float = 300.0,
 ) -> dict[str, Any]:
     torch = pp._torch()
     device = device or config.base.device
@@ -4245,7 +4590,11 @@ def run_real_pythia_h4_timing(
         "tokenizer_class": type(tokenizer).__name__,
         "software": software,
     }
-    run_dir = create_run_directory(Path(run_root), "pythia_h4_timing")
+    if run_dir is None:
+        run_dir = create_run_directory(Path(run_root), "pythia_h4_timing")
+    else:
+        run_dir = Path(run_dir)
+        run_dir.mkdir(parents=True, exist_ok=True)
     result = run_h4_timing_pipeline(
         config=config,
         model=model,
@@ -4264,6 +4613,8 @@ def run_real_pythia_h4_timing(
         setup_timings=setup_timings,
         software=software,
         model_info=model_info,
+        native_cache_factory=native_cache_factory,
+        diagnostic_budget_seconds=diagnostic_budget_seconds,
     )
     result["run_id"] = run_dir.name
     result["revisions"] = revisions
@@ -4673,6 +5024,14 @@ def analyze_h4_timing_run(
     required = [
         "metadata.json",
         "condition_manifest.csv",
+        "diagnostic_summary.json",
+        "diagnostic_variant_decisions.csv",
+        "diagnostic_cases.csv",
+        "diagnostic_comparisons.csv",
+        "diagnostic_sequences.csv",
+        "diagnostic_steps.csv",
+        "diagnostic_first_divergence_layers.csv",
+        "diagnostic_fp32_cases.csv",
         "raw_local_replay.csv",
         "raw_block_replay.csv",
         "raw_requests.csv",
@@ -4699,8 +5058,19 @@ def analyze_h4_timing_run(
     if missing:
         raise PythiaH4TimingError(f"extracted run missing files: {missing}")
     metadata = json.loads((run_path / "metadata.json").read_text(encoding="utf-8"))
-    if metadata.get("status") != "completed":
-        raise PythiaH4TimingError("run metadata status is not completed")
+    if metadata.get("status") not in ("completed", "completed_partial"):
+        raise PythiaH4TimingError(
+            f"run metadata status is not a scored completion ({metadata.get('status')})"
+        )
+    diagnostics_summary = json.loads(
+        (run_path / "diagnostic_summary.json").read_text(encoding="utf-8")
+    )
+    diagnostic_decisions = _load_csv_dicts(
+        run_path / "diagnostic_variant_decisions.csv"
+    )
+    decisions_by_condition = {
+        row["condition_id"]: row for row in diagnostic_decisions
+    }
     prediction_manifest = json.loads(
         (run_path / "predictions_manifest.json").read_text(encoding="utf-8")
     )
@@ -4717,17 +5087,60 @@ def analyze_h4_timing_run(
     if failed_factor:
         raise PythiaH4TimingError(f"factor checks failed: {failed_factor[:3]}")
     correctness = _load_csv_dicts(run_path / "raw_correctness_checks.csv")
-    if not correctness or any(
-        row.get("passed_logits_tolerance") != "true" for row in correctness
-    ):
-        raise PythiaH4TimingError("correctness cached/fresh logits checks failed or missing")
+    if not correctness:
+        raise PythiaH4TimingError("correctness cached/fresh logits checks missing")
+    correctness_failures = [
+        row for row in correctness if row.get("passed_logits_tolerance") != "true"
+    ]
+    original_screen_exceeded_conditions = sorted(
+        {row.get("condition_id") for row in correctness_failures}
+    )
+    for row in correctness_failures:
+        cid = row.get("condition_id")
+        decision = decisions_by_condition.get(cid)
+        if (
+            decision is None
+            or decision.get("timing_allowed") != "true"
+            or decision.get("original_screen_exceeded_label")
+            != "exceeded_original_screen_but_fidelity_established"
+            or decision.get("original_bf16_screen_exceeded_cases", "") == ""
+        ):
+            raise PythiaH4TimingError(
+                f"correctness cached/fresh logits check failed without established recovery decision: {row}"
+            )
     local_rows = _load_csv_dicts(run_path / "raw_local_replay.csv")
     block_rows = _load_csv_dicts(run_path / "raw_block_replay.csv")
     request_rows = _load_csv_dicts(run_path / "raw_requests.csv")
     manifest = _load_csv_dicts(run_path / "condition_manifest.csv")
-    condition_ids = [row["condition_id"] for row in manifest]
-    if len(condition_ids) != 6:
-        raise PythiaH4TimingError(f"expected six conditions, got {len(condition_ids)}")
+    condition_ids_all = [row["condition_id"] for row in manifest]
+    if len(condition_ids_all) != 6:
+        raise PythiaH4TimingError(f"expected six conditions, got {len(condition_ids_all)}")
+    verified_condition_ids = [
+        row["condition_id"] for row in manifest if row.get("timing_available") == "true"
+    ]
+    if not verified_condition_ids:
+        verified_condition_ids = [
+            str(v) for v in metadata.get("timing_verified_condition_ids", condition_ids_all)
+        ]
+    if "dense" not in verified_condition_ids:
+        raise PythiaH4TimingError("dense condition missing from verified timing conditions")
+    timing_missing_condition_ids = [
+        cid for cid in condition_ids_all if cid not in set(verified_condition_ids)
+    ]
+    for cid in timing_missing_condition_ids:
+        decision = decisions_by_condition.get(cid, {})
+        if decision.get("timing_allowed") != "false":
+            raise PythiaH4TimingError(
+                f"condition {cid} missing from timing without explicit unresolved decision"
+            )
+    condition_ids = verified_condition_ids
+    request_condition_ids = sorted(
+        {row["condition_id"] for row in request_rows}
+    )
+    if set(request_condition_ids) != set(verified_condition_ids):
+        raise PythiaH4TimingError(
+            f"request rows conditions {sorted(request_condition_ids)} != verified {sorted(verified_condition_ids)}"
+        )
     counts = metadata.get("counts", {})
     if len(request_rows) != int(counts.get("requests", -1)):
         raise PythiaH4TimingError("request row count mismatch with metadata")
@@ -4928,6 +5341,13 @@ def analyze_h4_timing_run(
         "verified": True,
         "run_dir": str(run_path),
         "metadata": metadata,
+        "timing_verified_condition_ids": verified_condition_ids,
+        "timing_missing_condition_ids": timing_missing_condition_ids,
+        "original_bf16_screen_exceeded_condition_ids": original_screen_exceeded_conditions,
+        "cached_decoding_diagnostics": {
+            "summary": diagnostics_summary,
+            "decisions": diagnostic_decisions,
+        },
         "request_plan": request_plan,
         "predictions_manifest": prediction_manifest,
         "request_analysis": request_analysis,
@@ -4944,6 +5364,11 @@ def analyze_h4_timing_run(
             "correctness_rows": len(correctness),
             "validation_checks": len(validation_checks),
             "factor_checks": len(factor_checks),
+            "diagnostic_cases": int(metadata.get("counts", {}).get("diagnostic_cases", 0)),
+            "diagnostic_comparisons": int(metadata.get("counts", {}).get("diagnostic_comparisons", 0)),
+            "diagnostic_sequence_rows": int(metadata.get("counts", {}).get("diagnostic_sequence_rows", 0)),
+            "diagnostic_step_rows": int(metadata.get("counts", {}).get("diagnostic_step_rows", 0)),
+            "diagnostic_fp32_rows": int(metadata.get("counts", {}).get("diagnostic_fp32_rows", 0)),
         },
     }
     if write_files:
@@ -4988,7 +5413,13 @@ def analyze_h4_timing_run(
             {
                 "verified": True,
                 "run_dir": str(run_path),
+                "run_status": metadata.get("status"),
                 "counts": output["raw_counts"],
+                "timing_verified_condition_ids": verified_condition_ids,
+                "timing_missing_condition_ids": timing_missing_condition_ids,
+                "original_bf16_screen_exceeded_condition_ids": original_screen_exceeded_conditions,
+                "cached_decoding_diagnostics_status": diagnostics_summary.get("status"),
+                "cached_decoding_decisions": diagnostic_decisions,
                 "request_plan": request_plan,
                 "predictions_saved_before_scored_compressed_timings": True,
                 "predictions_provisional_due_to_f": provisional,

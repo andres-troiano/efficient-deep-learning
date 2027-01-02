@@ -41,6 +41,46 @@ def _make_tiny_cached_lm(k=8, n=12, layers=3, vocab=17, seed=123, dtype=None):
     torch = pytest.importorskip("torch")
     dtype = torch.float32 if dtype is None else dtype
 
+    class _TinyDynamicLayer:
+        def __init__(self) -> None:
+            self.keys = None
+            self.values = None
+
+        def get_seq_length(self) -> int:
+            if self.keys is None or self.keys.numel() == 0:
+                return 0
+            return int(self.keys.shape[-2])
+
+        def update(self, key_states, value_states, layer_idx=None, *args, **kwargs):
+            if self.keys is None:
+                self.keys = key_states
+                self.values = value_states
+            else:
+                self.keys = torch.cat([self.keys, key_states], dim=-2)
+                self.values = torch.cat([self.values, value_states], dim=-2)
+            return self.keys, self.values
+
+    class _TinyDynamicCache:
+        def __init__(self, num_layers: int) -> None:
+            self.layers = [_TinyDynamicLayer() for _ in range(int(num_layers))]
+
+        def __len__(self) -> int:
+            return len(self.layers)
+
+        def get_seq_length(self, layer_idx: int = 0) -> int:
+            return self.layers[int(layer_idx)].get_seq_length()
+
+        def get_mask_sizes(self, query_length: int, layer_idx: int = 0):
+            return self.get_seq_length(layer_idx) + int(query_length), 0
+
+        def update(self, key_states, value_states, layer_idx=None, *args, **kwargs):
+            idx = 0 if layer_idx is None else int(layer_idx)
+            return self.layers[idx].update(key_states, value_states, idx)
+
+        def __iter__(self):
+            for layer in self.layers:
+                yield layer.keys, layer.values, None
+
     class _MLP(torch.nn.Module):
         def __init__(self) -> None:
             super().__init__()
@@ -53,8 +93,9 @@ def _make_tiny_cached_lm(k=8, n=12, layers=3, vocab=17, seed=123, dtype=None):
             )
 
     class _AttnMLP(torch.nn.Module):
-        def __init__(self) -> None:
+        def __init__(self, layer_index: int) -> None:
             super().__init__()
+            self.layer_index = int(layer_index)
             self.norm1 = torch.nn.LayerNorm(k)
             self.q = torch.nn.Linear(k, k, bias=True)
             self.key = torch.nn.Linear(k, k, bias=True)
@@ -65,75 +106,93 @@ def _make_tiny_cached_lm(k=8, n=12, layers=3, vocab=17, seed=123, dtype=None):
 
         def forward(
             self,
-            hidden_states,
+            hidden_states=None,
             attention_mask=None,
             position_ids=None,
             layer_past=None,
             use_cache=False,
             output_attentions=False,
+            **kwargs,
         ):
-            bsz, seq_len, _ = hidden_states.shape
+            if hidden_states is None:
+                hidden_states = kwargs.get("hidden_states")
             residual = hidden_states
             x = self.norm1(hidden_states)
             q = self.q(x)
             kk = self.key(x)
             vv = self.val(x)
-            past_len = 0
             if layer_past is not None:
-                past_k, past_v = layer_past
-                past_len = int(past_k.shape[1])
-                kk = torch.cat([past_k, kk], dim=1)
-                vv = torch.cat([past_v, vv], dim=1)
+                kk, vv = layer_past.update(kk, vv, self.layer_index)
             attn_weights = torch.matmul(q, kk.transpose(-1, -2)) / math.sqrt(k)
-            key_positions = torch.arange(kk.shape[1], device=hidden_states.device)
-            query_positions = torch.arange(past_len, past_len + seq_len, device=hidden_states.device)
-            allowed = key_positions.unsqueeze(0) <= query_positions.unsqueeze(1)
-            allowed = allowed.unsqueeze(0)
-            attn_weights = attn_weights.masked_fill(~allowed, -1e9)
-            attn_probs = torch.softmax(attn_weights, dim=-1)
+            if attention_mask is not None:
+                mask = attention_mask
+                if mask.ndim == 4:
+                    mask = mask[:, 0, :, :]
+                if mask.dtype == torch.bool:
+                    attn_weights = attn_weights.masked_fill(~mask, -1e9)
+                else:
+                    attn_weights = attn_weights + mask.to(attn_weights.dtype)
+            attn_probs = torch.softmax(attn_weights.float(), dim=-1).to(q.dtype)
             attn_out = self.out(torch.matmul(attn_probs, vv))
             hidden_states = residual + attn_out
             residual2 = hidden_states
             hidden_states = residual2 + self.mlp(self.norm2(hidden_states))
-            present = (kk, vv) if use_cache else None
-            outputs = (hidden_states,)
-            if use_cache:
-                outputs = (hidden_states, present)
             if output_attentions:
-                outputs = outputs + (attn_probs,)
-            return outputs
+                return hidden_states, attn_probs
+            return hidden_states
 
     class _Backbone(torch.nn.Module):
         def __init__(self) -> None:
             super().__init__()
             self.embed_in = torch.nn.Embedding(vocab, k)
-            self.layers = torch.nn.ModuleList([_AttnMLP() for _ in range(layers)])
+            self.layers = torch.nn.ModuleList([_AttnMLP(i) for i in range(layers)])
             self.final_layer_norm = torch.nn.LayerNorm(k)
 
         def forward(
             self,
             input_ids,
             attention_mask=None,
+            position_ids=None,
+            cache=None,
             use_cache=False,
-            past_key_values=None,
+            **kwargs,
         ):
             hidden = self.embed_in(input_ids)
-            new_past = []
-            for index, layer in enumerate(self.layers):
-                layer_past = past_key_values[index] if past_key_values is not None else None
-                out = layer(
+            batch_size, seq_len, _ = hidden.shape
+            if use_cache and cache is None:
+                cache = _TinyDynamicCache(len(self.layers))
+            past_len = cache.get_seq_length() if cache is not None else 0
+            if position_ids is None:
+                position_ids = (
+                    torch.arange(seq_len, device=hidden.device) + past_len
+                ).unsqueeze(0)
+            kv_total = past_len + seq_len
+            q_positions = position_ids.view(1, -1)
+            kv_positions = torch.arange(kv_total, device=hidden.device).view(1, -1)
+            allowed = kv_positions.unsqueeze(1) <= q_positions.unsqueeze(-1)
+            # allowed shape [1, q_len, kv_total] -> [B,1,q,kv]
+            allowed = allowed.unsqueeze(0).expand(batch_size, 1, seq_len, kv_total)
+            if attention_mask is not None and attention_mask.ndim == 2:
+                padding = attention_mask.to(torch.bool).view(batch_size, 1, 1, kv_total)
+                allowed = allowed & padding
+            min_dtype = torch.finfo(hidden.dtype).min
+            causal_mask = torch.where(
+                allowed,
+                torch.zeros((), dtype=hidden.dtype, device=hidden.device),
+                torch.tensor(min_dtype, dtype=hidden.dtype, device=hidden.device),
+            )
+            for layer in self.layers:
+                hidden = layer(
                     hidden,
-                    attention_mask=attention_mask,
-                    layer_past=layer_past,
+                    attention_mask=causal_mask,
+                    position_ids=position_ids,
+                    layer_past=cache,
                     use_cache=use_cache,
                 )
-                hidden = out[0]
-                if use_cache:
-                    new_past.append(out[1])
             hidden = self.final_layer_norm(hidden)
             return SimpleNamespace(
                 last_hidden_state=hidden,
-                past_key_values=tuple(new_past) if use_cache else None,
+                cache=cache if use_cache else None,
             )
 
     class _CausalLM(torch.nn.Module):
@@ -153,13 +212,31 @@ def _make_tiny_cached_lm(k=8, n=12, layers=3, vocab=17, seed=123, dtype=None):
         def get_output_embeddings(self):
             return self.embed_out
 
-        def forward(self, input_ids, attention_mask=None, use_cache=False):
-            hidden = self.gpt_neox(
+        def _new_native_cache(self):
+            return _TinyDynamicCache(layers)
+
+        def forward(
+            self,
+            input_ids,
+            attention_mask=None,
+            position_ids=None,
+            cache=None,
+            use_cache=False,
+            logits_to_keep=0,
+            **kwargs,
+        ):
+            output = self.gpt_neox(
                 input_ids,
                 attention_mask=attention_mask,
+                position_ids=position_ids,
+                cache=cache,
                 use_cache=use_cache,
-            ).last_hidden_state
-            return SimpleNamespace(logits=self.embed_out(hidden))
+            )
+            hidden = output.last_hidden_state
+            if isinstance(logits_to_keep, int) and logits_to_keep > 0:
+                hidden = hidden[:, -int(logits_to_keep) :, :]
+            logits = self.embed_out(hidden)
+            return SimpleNamespace(logits=logits, cache=output.cache)
 
     model = _CausalLM()
     gen = torch.Generator().manual_seed(seed)
@@ -182,7 +259,6 @@ def _make_tiny_cached_lm(k=8, n=12, layers=3, vocab=17, seed=123, dtype=None):
     for parameter in model.parameters():
         parameter.requires_grad_(False)
     return model
-
 
 class _TinyTokenizer:
     pad_token_id = 0
@@ -449,7 +525,7 @@ def test_cached_fixture_generation_cache_reset_lengths_last_token_and_correctnes
     assert result["fresh_cache_started"] is True
     assert result["early_stop_enabled"] is False
     assert result["final_cache_length"] == 128 + 63
-    assert result["cache_type"] == "tuple"
+    assert result["cache_type"] == "_TinyDynamicCache"
     second = h4.generate_greedy_request(
         model=model,
         config=config,
@@ -650,6 +726,7 @@ def test_full_tiny_h4_pipeline_capture_replay_analysis_and_artifacts(tmp_path: P
         device="cpu",
         setup_timings={"synthetic_setup_seconds": 0.01},
         software={"torch": torch.__version__},
+        native_cache_factory=lambda m: m._new_native_cache(),
         model_info={
             "total_parameters": 1,
             "head": {"vocab_size": 17},
