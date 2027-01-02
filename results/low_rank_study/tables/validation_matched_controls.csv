@@ -1,0 +1,6 @@
+variant,kind,selected_positions,subset_nll_sum,subset_mean_nll,subset_kl_sum_nats,subset_mean_forward_kl_nats,dense_self_kl_abs,dense_self_kl_tolerance
+dense,control,1024,2464.81742849,2.40704827001,0,0,0,1e-06
+activation_aware_svd_r1024,control,1024,2781.79829642,2.71659989885,372.15427303,0.363431907255,,
+activation_aware_svd_r1280,control,1024,2597.88861391,2.53700059952,180.209060184,0.175985410336,,
+activation_aware_svd_r1536,control,1024,2518.12248827,2.45910399245,83.3488124638,0.0813953246717,,
+truncated_svd_r1536,control,1024,3571.90358498,3.4881870947,1186.41733567,1.15861067937,,

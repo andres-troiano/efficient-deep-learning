@@ -1,0 +1,9 @@
+{
+  "count": 48,
+  "max_absolute_error_speedup": 0.13051088909984754,
+  "mean_absolute_error_speedup": 0.05444580081918415,
+  "mean_relative_error": 0.05709128542298537,
+  "mean_signed_error_speedup": 0.05315915252497397,
+  "median_absolute_error_speedup": 0.04979636371942553,
+  "median_relative_error": 0.05233841912459454
+}

@@ -1,0 +1,83 @@
+{
+  "by_batch": {
+    "1": {
+      "decode": {
+        "clean_dense_phase_seconds": 0.6332006225585938,
+        "f_all_instrumented_denominator_median": 0.13959675062324703,
+        "f_all_layers": 0.15577784122811902,
+        "f_all_layers_max": 0.16215145091236405,
+        "f_all_layers_min": 0.1547855996367688,
+        "f_attribution_reliable": true,
+        "f_layers0_7": 0.07796192104740067,
+        "f_layers0_7_max": 0.08127218750127267,
+        "f_layers0_7_min": 0.07753180157041058,
+        "f_other_layers": 0.07781592018071835,
+        "instrumented_over_clean_phase_ratio_median": 1.1159130891845943,
+        "instrumented_over_clean_phase_ratio_range": [
+          1.1047383264835928,
+          1.3138480170196538
+        ],
+        "instrumented_phase_seconds_median": 0.7065968627929687
+      },
+      "prefill": {
+        "clean_dense_phase_seconds": 0.01166643238067627,
+        "f_all_instrumented_denominator_median": 0.13762551649076005,
+        "f_all_layers": 0.1578628293420308,
+        "f_all_layers_max": 0.15819746462703244,
+        "f_all_layers_min": 0.15710029968488878,
+        "f_attribution_reliable": true,
+        "f_layers0_7": 0.07889164246022343,
+        "f_layers0_7_max": 0.07906718890205712,
+        "f_layers0_7_min": 0.07874352534949937,
+        "f_other_layers": 0.07897118688180738,
+        "instrumented_over_clean_phase_ratio_median": 1.1494777179466826,
+        "instrumented_over_clean_phase_ratio_range": [
+          1.1071710037512035,
+          1.1787939826737874
+        ],
+        "instrumented_phase_seconds_median": 0.013410304069519043
+      }
+    },
+    "8": {
+      "decode": {
+        "clean_dense_phase_seconds": 0.6277296142578125,
+        "f_all_instrumented_denominator_median": 0.1340141874439915,
+        "f_all_layers": 0.161006898916137,
+        "f_all_layers_max": 0.16328054067694492,
+        "f_all_layers_min": 0.15862702260922878,
+        "f_attribution_reliable": true,
+        "f_layers0_7": 0.08072051101652816,
+        "f_layers0_7_max": 0.08199718826943621,
+        "f_layers0_7_min": 0.07936058861628002,
+        "f_other_layers": 0.08028638789960882,
+        "instrumented_over_clean_phase_ratio_median": 1.201416820017109,
+        "instrumented_over_clean_phase_ratio_range": [
+          1.1277611587362302,
+          1.2278415498250708
+        ],
+        "instrumented_phase_seconds_median": 0.7541649169921875
+      },
+      "prefill": {
+        "clean_dense_phase_seconds": 0.02753228759765625,
+        "f_all_instrumented_denominator_median": 0.2332869067290206,
+        "f_all_layers": 0.23547276874685483,
+        "f_all_layers_max": 0.23673150862066578,
+        "f_all_layers_min": 0.23497996393865733,
+        "f_attribution_reliable": true,
+        "f_layers0_7": 0.1166792973417524,
+        "f_layers0_7_max": 0.11723137710733082,
+        "f_layers0_7_min": 0.11633875318603978,
+        "f_other_layers": 0.11879347140510244,
+        "instrumented_over_clean_phase_ratio_median": 1.0147655174477765,
+        "instrumented_over_clean_phase_ratio_range": [
+          1.0064680279279699,
+          1.018336043441538
+        ],
+        "instrumented_phase_seconds_median": 0.027938816070556642
+      }
+    }
+  },
+  "f_attribution_reliable": true,
+  "never_flop_or_weight_fraction": true,
+  "uncertainty_note": "f is the instrumented dense-expansion CUDA-event layer time divided by the clean dense phase CUDA-event time; instrumented/clean ratios and ranges are reported, and predictions are labeled provisional if the ratio is far from 1."
+}

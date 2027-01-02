@@ -1,0 +1,7 @@
+condition_id,method,rank,alpha,replaced_layer_count,replaced_layers,selected_on_validation,selection_note
+dense,dense,,,0,,false,baseline reference
+activation_aware_svd_r1024,activation_aware_svd,1024,0.001,16,0;1;2;3;4;5;6;7;8;9;10;11;12;13;14;15,false,
+truncated_svd_r1024,truncated_svd,1024,,16,0;1;2;3;4;5;6;7;8;9;10;11;12;13;14;15,false,
+activation_aware_svd_r1536,activation_aware_svd,1536,0.001,16,0;1;2;3;4;5;6;7;8;9;10;11;12;13;14;15,false,
+truncated_svd_r1536,truncated_svd,1536,,16,0;1;2;3;4;5;6;7;8;9;10;11;12;13;14;15,false,
+activation_aware_svd_r1536_layers0_7,activation_aware_svd,1536,0.001,8,0;1;2;3;4;5;6;7,true,exploratory selection on reused validation; not selected on test

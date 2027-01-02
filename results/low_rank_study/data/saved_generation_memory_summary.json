@@ -1,0 +1,15 @@
+{
+  "after_factor_cache_allocated_bytes": 3714178560,
+  "after_factor_cache_reserved_bytes": 4611637248,
+  "baseline_model_allocated_bytes_before_factors": 2023577088,
+  "baseline_model_reserved_bytes_before_factors": 2994733056,
+  "factor_build_peak_allocated_bytes": 4815216128,
+  "factor_build_peak_reserved_bytes": 5150605312,
+  "final_allocated_bytes": 4064072192,
+  "final_reserved_bytes": 5890899968,
+  "note": "Pilot process allocator probe; original dense weights and all cached variant factor sets remained resident for comparison. This is not deployment memory and is separate from static weight savings.",
+  "per_request_max_peak_allocated_bytes": 3924677632,
+  "per_request_max_peak_reserved_bytes": 8017412096,
+  "shared_baseline_allocated_bytes": 3714178560,
+  "shared_baseline_reserved_bytes": 4611637248
+}

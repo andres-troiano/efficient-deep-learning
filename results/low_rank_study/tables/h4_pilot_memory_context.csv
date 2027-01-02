@@ -1,0 +1,11 @@
+metric,bytes,mib,note
+after_factor_cache_allocated,3714178560,3542.11669921875,Pilot process allocator probe; includes original dense weights plus all cached variant factor sets for comparison. Not deployment memory and separate from static weight savings.
+after_factor_cache_reserved,4611637248,4398.0,Pilot process allocator probe; includes original dense weights plus all cached variant factor sets for comparison. Not deployment memory and separate from static weight savings.
+factor_build_peak_allocated,4815216128,4592.14794921875,Pilot process allocator probe; includes original dense weights plus all cached variant factor sets for comparison. Not deployment memory and separate from static weight savings.
+factor_build_peak_reserved,5150605312,4912.0,Pilot process allocator probe; includes original dense weights plus all cached variant factor sets for comparison. Not deployment memory and separate from static weight savings.
+final_allocated,4064072192,3875.80126953125,Pilot process allocator probe; includes original dense weights plus all cached variant factor sets for comparison. Not deployment memory and separate from static weight savings.
+final_reserved,5890899968,5618.0,Pilot process allocator probe; includes original dense weights plus all cached variant factor sets for comparison. Not deployment memory and separate from static weight savings.
+per_request_max_peak_allocated,3924677632,3742.8642578125,Pilot process allocator probe; includes original dense weights plus all cached variant factor sets for comparison. Not deployment memory and separate from static weight savings.
+per_request_max_peak_reserved,8017412096,7646.0,Pilot process allocator probe; includes original dense weights plus all cached variant factor sets for comparison. Not deployment memory and separate from static weight savings.
+shared_baseline_allocated,3714178560,3542.11669921875,Pilot process allocator probe; includes original dense weights plus all cached variant factor sets for comparison. Not deployment memory and separate from static weight savings.
+shared_baseline_reserved,4611637248,4398.0,Pilot process allocator probe; includes original dense weights plus all cached variant factor sets for comparison. Not deployment memory and separate from static weight savings.

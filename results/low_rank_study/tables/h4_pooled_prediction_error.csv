@@ -1,0 +1,2 @@
+count,mae_speedup,median_absolute_error_speedup,max_absolute_error_speedup,mean_signed_error_speedup,mean_relative_error,median_relative_error
+48,0.05444580081918415,0.04979636371942553,0.13051088909984754,0.05315915252497397,0.05709128542298537,0.05233841912459454

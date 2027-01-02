@@ -1,0 +1,23 @@
+{
+  "S_source": "local projection replay ratio of sums over matched layers at matching prefill/decode shapes",
+  "amdahl_formula": "S_pred = 1 / ((1 - f) + f / S)",
+  "blocks": 5,
+  "f_attribution_reliable": true,
+  "f_source": "instrumented dense pass / clean dense phase device time; uncertainty recorded",
+  "feasible": true,
+  "independent_of_method_wins": true,
+  "overhead_factor": 1.15,
+  "predictions_provisional_due_to_f_attribution": false,
+  "predictions_saved_before_scored_compressed_timings": true,
+  "reason": "target 5 randomized paired blocks x 5 matched request sets fit",
+  "request_sets_per_block": 5,
+  "symmetric_reduction_applied": false,
+  "target_blocks": 5,
+  "target_request_sets": 5,
+  "text_path_blocks": 5,
+  "warmup_rule": "2 to 3 unscored warmup requests per variant/batch until last two within 15% or max 3",
+  "warmup_times_used_seconds": {
+    "1": 0.652820545499992,
+    "8": 0.6625309255000218
+  }
+}

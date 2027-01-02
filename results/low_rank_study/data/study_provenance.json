@@ -1,0 +1,142 @@
+{
+  "compression_definition": {
+    "alpha": 0.001,
+    "calibration": "train-only uncentered second moment C_l = X_l^T X_l / n; 32,768 eligible positions from 70 windows touching 63 train articles; window 512, seed 2027; 18 batches; one shared dense pass per batch; no validation or test inputs in calibration or fitting.",
+    "factor_construction": "one FP32 economy SVD of W and one of R W per layer (32 SVDs); reused across ranks 1024/1536 and layer subsets; BF16 factors cached during evaluation; no dense weight reconstruction during compressed inference.",
+    "forward_map": "Y = (X A^T) B^T + b using two BF16 linear maps with no intermediate activation; original bias applied only after the second map; original GELU, attention, residuals and LM head unchanged; each variant propagates its own hidden states.",
+    "lambda_rule": "lambda_l = alpha * trace(C_l) / 2048",
+    "methods": [
+      "truncated_svd",
+      "activation_aware_svd"
+    ],
+    "static_savings_note": "Static BF16 matrix bytes actually replaced; unchanged biases excluded; not an allocator peak, deployment memory or measured latency."
+  },
+  "description": "First self-contained study of low-rank MLP expansion factorization on Pythia-1B: projection latency prediction, full-model held-out quality, synchronized request timing and where local projection gains disappear.",
+  "device": {
+    "compute_capability": "8.6",
+    "gpu": "NVIDIA A10",
+    "memory_gib": 23.7,
+    "multiprocessors": 72,
+    "native_bfloat16": true,
+    "scope_note": "Single A10 device run per study stage; no cross-device or run-to-run replication."
+  },
+  "generation_timing": {
+    "batches": [
+      1,
+      8
+    ],
+    "blocks": 5,
+    "decode_steps_after_first_token": 63,
+    "decoding": "Greedy decoding, GPU argmax, no early stop, fresh cache per request, final observed cache length 191; last-token-only projection through the pretrained LM head; no tokenization or per-token host sync inside timed device-resident requests.",
+    "evidence_label": "Validation-prompt generation timing on one A10 (not test timing).",
+    "generated_tokens": 64,
+    "metrics": "Synchronized wall request latency is the primary end-to-end metric; CUDA request event time is a cross-check on the same observations, not a second independent request sample; TTFT and decode time per token are CUDA-event phase timings; aggregate output tokens/s reported for wall and event.",
+    "paired_requests_per_condition_per_batch": 25,
+    "pairing": "Matched request sets across all six conditions within each block; condition execution order randomized per block; dense/factored variant ordering interleaved.",
+    "prompt_source": "Unpadded 128-token prefixes from the 52 valid validation articles; 45 distinct prompt slots across batch 1 and batch 8 request sets.",
+    "prompt_tokens": 128,
+    "request_sets_per_block": 5,
+    "single_job_scope": "All timing observations come from one timing job with five within-job randomized blocks. Block intervals describe within-job block variation, not independent job, GPU or hardware uncertainty.",
+    "speedup_definition": "Dense time divided by variant time. Primary estimate is the ratio of sums over 25 matched requests per condition and batch; paired block bootstrap resamples the five matched whole blocks (5,000 resamples, seed 2027, 95% percentile interval). Block spread is the range of the five block ratio-of-sums estimates relative to their median; a >5% spread is flagged.",
+    "text_path": "Separate batch-1 raw-text path (tokenization, host-device transfer, generation, transfer back and decoding), 5 blocks x 6 conditions = 30 rows; kept distinct from the device-resident main metric.",
+    "total_scored_requests": 300,
+    "warmup_rows": 24,
+    "warmup_rule": "2 to 3 unscored warmup requests per condition/batch until the last two are within 15% or max 3; 2 used here."
+  },
+  "model_geometry": {
+    "dtype_bytes": 2,
+    "hidden_size": 2048,
+    "in_features": 2048,
+    "layers": 16,
+    "mlp_expansion": 8192,
+    "out_features": 8192,
+    "replaced_module": "gpt_neox.layers.i.mlp.dense_h_to_4h",
+    "total_parameter_bytes": 2023563264,
+    "total_parameter_mib": 1929.8203125,
+    "total_parameters": 1011781632,
+    "vocabulary_size": 50304
+  },
+  "practical_target": {
+    "fewer_static_weight_bytes": true,
+    "max_relative_perplexity_increase_percent": 5.0,
+    "min_synchronized_wall_request_speedup_batch1": 1.05,
+    "note": "A practical decision requires all three components on the stated workload and platform. Batch 8 is reported separately and is not pooled with batch 1.",
+    "primary_batch": 1,
+    "secondary_batch": 8
+  },
+  "precision": {
+    "attention_backend_generation_timing": "eager",
+    "attention_backend_note": "The held-out test path reused the earlier full-model loader without an attention override and recorded sdpa at runtime; the earlier loader metadata did not record a backend. Generation timing used eager attention with a K/V cache. Quality and timing were therefore not collected under one matched attention backend.",
+    "attention_backend_test_teacher_forcing": "sdpa",
+    "cache_type": "DynamicCache",
+    "factor_construction": "float32",
+    "factors": "bfloat16",
+    "float32_matmul_precision": "highest",
+    "lm_head": "bfloat16",
+    "model_parameters": "bfloat16",
+    "test_log_probabilities": "float32",
+    "test_nll_accumulation": "float64",
+    "tf32_cudnn": false,
+    "tf32_matmul": false,
+    "torch_num_interop_threads": 1,
+    "torch_num_threads": 2
+  },
+  "public_data_policy": {
+    "bundled_content": "Only anonymized sufficient statistics, paired timing observations, saved predictions, replay observations, compact diagnostic summaries and curated provenance are included.",
+    "excluded_content": "No corpus text, prompts, token IDs, model weights, logits, hidden states, raw archives, logs, secrets or machine-specific metadata are included.",
+    "note": "Anonymized article IDs are opaque upstream hashes; prompt_ids are small request-set slot labels, not token IDs."
+  },
+  "quality_evaluation": {
+    "bootstrap": "5,000 paired whole-article resamples, seed 2027, same article draws across all six conditions; ratios of sums recomputed within each draw; 95% percentile intervals describe article-level uncertainty only, not run or hardware uncertainty.",
+    "exploratory_selection_note": "The blocks 0-7 rank 1536 candidate was selected by screening a reused validation set. Its held-out test result is an exploratory validation-selected evaluation; the equal-rank activation-aware minus truncated contrasts were prespecified. No test-based selection, tuning or reranking was performed.",
+    "primary_split": "WikiText-2 Raw test; explicit test Parquet only; validation split not loaded during test scoring.",
+    "scoring": "Teacher forcing over the full vocabulary; FP32 log probabilities; FP64 NLL sums; token-weighted ratios of sums; all 62 articles included with no outcome or length exclusion.",
+    "test_article_length_max": 16247,
+    "test_article_length_mean": 4633.5,
+    "test_article_length_min": 31,
+    "test_articles": 62,
+    "test_eligible_targets": 287215,
+    "test_parquet_rows": 4358,
+    "test_tokenized_tokens": 287277,
+    "test_windows": 532,
+    "validation_articles": 52,
+    "validation_eligible_targets": 185722,
+    "validation_excluded_articles": 8,
+    "validation_excluded_tokens": 65471,
+    "validation_pool_articles": 60,
+    "validation_pool_tokens": 251245,
+    "validation_tokens": 185774,
+    "validation_windows": 338,
+    "windowing": "1024-token windows, stride 512, no cross-article context; padding masked by position; each eligible next token scored once; max(article_length - 1, 0) targets per article."
+  },
+  "schema_version": 1,
+  "software": {
+    "cuda": "13.2",
+    "cudnn": "92801",
+    "datasets": "5.2.0",
+    "model_class": "GPTNeoXForCausalLM",
+    "python": "3.12.16",
+    "torch": "2.16.0+cu132",
+    "transformers": "5.27.1"
+  },
+  "title": "When Does Low-Rank Compression Accelerate Transformer Inference?",
+  "upstreams": {
+    "dataset": {
+      "attribution": "WikiText-2 Raw by Salesforce; no corpus text, prompts or token IDs are bundled here.",
+      "config": "wikitext-2-raw-v1",
+      "license": "CC BY-SA 3.0 (upstream dataset)",
+      "name": "Salesforce/wikitext",
+      "revision": "b08601e04326c79dfdd32d625aee71d232d685c3"
+    },
+    "model": {
+      "attribution": "Pythia-1B by EleutherAI; model weights are not redistributed here.",
+      "declared_license": "Apache-2.0 (as declared by the upstream checkpoint)",
+      "name": "EleutherAI/pythia-1b",
+      "revision": "f73d7dcc545c8bd326d8559c8ef84ffe92fea6b2"
+    },
+    "tokenizer": {
+      "name": "EleutherAI/pythia-1b",
+      "revision": "f73d7dcc545c8bd326d8559c8ef84ffe92fea6b2"
+    }
+  }
+}
