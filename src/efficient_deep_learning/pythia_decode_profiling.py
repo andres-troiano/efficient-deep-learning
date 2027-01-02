@@ -760,9 +760,16 @@ def _is_runtime_sync_name(name: str) -> bool:
     return "synchronize" in lower or "sync" in lower and ("cuda" in lower or "stream" in lower)
 
 
+def _is_runtime_graph_launch_name(name: str) -> bool:
+    lower = name.lower()
+    return "graphlaunch" in lower or ("graph" in lower and "launch" in lower)
+
+
 def _classify_cpu_name(name: str, *, in_target_range: bool, kind: str) -> str:
     lower = name.lower()
     if kind == "cpu_runtime":
+        if _is_runtime_graph_launch_name(name):
+            return "runtime_graph_launch"
         if _is_runtime_launch_name(name):
             return "runtime_launch_kernel"
         if _is_runtime_copy_name(name):
@@ -926,7 +933,8 @@ def extract_trace_records(events: Iterable[Any]) -> list[dict[str, Any]]:
         else:
             lower = name.lower()
             runtime = (
-                _is_runtime_launch_name(name)
+                _is_runtime_graph_launch_name(name)
+                or _is_runtime_launch_name(name)
                 or _is_runtime_copy_name(name)
                 or _is_runtime_memset_name(name)
                 or _is_runtime_sync_name(name)
@@ -1235,6 +1243,9 @@ def summarize_trace_records(
     launch_events = [
         r for r in cpu_runtime if r.get("family") == "runtime_launch_kernel"
     ]
+    graph_launch_events = [
+        r for r in cpu_runtime if r.get("family") == "runtime_graph_launch"
+    ]
     copy_launch_events = [r for r in cpu_runtime if r.get("family") == "runtime_copy"]
     memset_launch_events = [r for r in cpu_runtime if r.get("family") == "runtime_memset"]
 
@@ -1280,6 +1291,7 @@ def summarize_trace_records(
             "cpu_self_time_seconds_by_family": cpu_self_seconds_by_family,
             "cpu_runtime_event_names": sorted({str(r.get("name")) for r in cpu_runtime})[:40],
             "cpu_runtime_launch_kernel_event_count": len(launch_events),
+            "cpu_runtime_graph_launch_event_count": len(graph_launch_events),
             "cpu_runtime_memcpy_event_count": len(copy_launch_events),
             "cpu_runtime_memset_event_count": len(memset_launch_events),
             "cuda_runtime_events_captured": bool(len(cpu_runtime) > 0),
@@ -1390,6 +1402,7 @@ def summarize_trace_records(
         "stream_id_values": stream_values,
         "stream_count": len(stream_values),
         "cpu_runtime_launch_kernel_event_count": len(launch_events),
+        "cpu_runtime_graph_launch_event_count": len(graph_launch_events),
         "cpu_runtime_memcpy_event_count": len(copy_launch_events),
         "cpu_runtime_memset_event_count": len(memset_launch_events),
         "cpu_runtime_event_names": sorted({str(r.get("name")) for r in cpu_runtime})[:40],
