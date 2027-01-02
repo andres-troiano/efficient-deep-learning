@@ -47,19 +47,19 @@ CONDITION_LABELS = {
 }
 CONDITION_SHORT_LABELS = {
     "dense": "Dense",
-    "activation_aware_svd_r1024": "AA r=1024",
-    "truncated_svd_r1024": "T r=1024",
-    "activation_aware_svd_r1536": "AA r=1536",
-    "truncated_svd_r1536": "T r=1536",
-    "activation_aware_svd_r1536_layers0_7": "AA r=1536\nlayers 0-7",
+    "activation_aware_svd_r1024": "AA 1024",
+    "truncated_svd_r1024": "T 1024",
+    "activation_aware_svd_r1536": "AA 1536",
+    "truncated_svd_r1536": "T 1536",
+    "activation_aware_svd_r1536_layers0_7": "AA 1536 partial",
 }
 CONDITION_COLORS = {
-    "dense": "#4d4d4d",
-    "activation_aware_svd_r1024": "#1f77b4",
-    "truncated_svd_r1024": "#2ca02c",
-    "activation_aware_svd_r1536": "#ff7f0e",
-    "truncated_svd_r1536": "#d62728",
-    "activation_aware_svd_r1536_layers0_7": "#9467bd",
+    "dense": "#222222",
+    "activation_aware_svd_r1024": "#0072B2",
+    "truncated_svd_r1024": "#7B3294",
+    "activation_aware_svd_r1536": "#E69F00",
+    "truncated_svd_r1536": "#C0392B",
+    "activation_aware_svd_r1536_layers0_7": "#009E73",
 }
 
 SENSITIVITY_CONDITION_ORDER = [
@@ -3285,87 +3285,47 @@ def analyze_public_study(
 
 
 def _render_main_figure(analysis: Mapping[str, Any], svg_path: Path, png_path: Path | None) -> None:
+    """Main trade-off figure: held-out test quality vs synchronized wall speedup."""
     import matplotlib
 
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     from matplotlib.lines import Line2D
-    import numpy as np
+    from matplotlib.patches import Patch
 
-    fig, axes = plt.subplots(1, 2, figsize=(12.6, 5.9), gridspec_kw={"width_ratios": [1.0, 1.55]})
-    fig.subplots_adjust(left=0.075, right=0.985, top=0.84, bottom=0.28, wspace=0.27)
+    fig, ax = plt.subplots(figsize=(8.8, 6.0))
+    fig.subplots_adjust(left=0.11, right=0.985, top=0.85, bottom=0.30)
 
-    # Panel A: H3 paired test contrasts at equal rank.
-    ax = axes[0]
-    h3_rows = analysis["h3_rows"]
-    x = np.arange(len(h3_rows))
-    deltas = np.array([float(row["point_nll_delta_activation_minus_truncated"]) for row in h3_rows])
-    lows = np.array([float(row["ci95_low"]) for row in h3_rows])
-    highs = np.array([float(row["ci95_high"]) for row in h3_rows])
-    yerr = np.vstack([deltas - lows, highs - deltas])
-    ax.axhline(0.0, color="black", linestyle="--", linewidth=1.0)
-    ax.errorbar(
-        x,
-        deltas,
-        yerr=yerr,
-        fmt="o",
-        color="#1f77b4",
-        ecolor="#1f77b4",
-        markersize=8,
-        elinewidth=1.8,
-        capsize=5,
-    )
-    for xi, row, delta, low, high in zip(x, h3_rows, deltas, lows, highs):
-        ax.annotate(
-            f"{delta:.4f}\n[{low:.4f}, {high:.4f}]",
-            xy=(xi, delta),
-            xytext=(0, -42 if delta > -2.0 else 22),
-            textcoords="offset points",
-            ha="center",
-            fontsize=8.2,
-        )
-    ax.set_xticks(x)
-    ax.set_xticklabels([f"rank {int(row['rank'])}\n(AA - T)" for row in h3_rows])
-    ax.set_xlim(-0.55, 1.55)
-    ax.set_ylim(-4.15, 0.65)
-    ax.set_ylabel("Paired NLL contrast $L_{AA} - L_T$ (nats/token)")
-    ax.set_title("H3: activation-aware vs truncated SVD\nheld-out WikiText-2 Raw test (62 articles, 287,215 targets)", fontsize=10)
-    ax.grid(axis="y", alpha=0.25)
-    ax.text(
-        0.5,
-        0.04,
-        "Negative favors activation-aware SVD.\nBars: 95% paired whole-article bootstrap CI (5,000 draws, seed 2027).\nRanks reported separately; no pooling.",
-        transform=ax.transAxes,
-        ha="center",
-        va="bottom",
-        fontsize=7.4,
-        bbox={"facecolor": "white", "edgecolor": "#999999", "alpha": 0.9},
-    )
-
-    # Panel B: held-out test quality vs synchronized wall speedup, both batches.
-    ax = axes[1]
     release = {row["condition_id"]: row for row in analysis["release_rows"]}
-    ax.axvline(SPEEDUP_TARGET, color="#2ca02c", linestyle="--", linewidth=1.2)
-    ax.axvline(1.0, color="#666666", linestyle=":", linewidth=1.0)
-    ax.axhline(PERCENT_PPL_THRESHOLD, color="#d62728", linestyle="--", linewidth=1.2)
-    ax.axvspan(SPEEDUP_TARGET, 1.085, color="#2ca02c", alpha=0.06)
+    target_green = "#2ca02c"
+    y_min = -1.5
+    y_max = 16000.0
+    x_min = 0.885
+    x_max = 1.085
 
-    offsets = {
-        "dense": (8, 2),
-        "activation_aware_svd_r1024": (8, 16),
-        "truncated_svd_r1024": (8, 16),
-        "activation_aware_svd_r1536": (8, 16),
-        "truncated_svd_r1536": (8, 16),
-        "activation_aware_svd_r1536_layers0_7": (-8, -15),
+    # Shade only the joint target intersection: speedup >= 1.05x and PPL increase <= +5%.
+    ax.fill_between(
+        [SPEEDUP_TARGET, x_max],
+        [y_min, y_min],
+        [PERCENT_PPL_THRESHOLD, PERCENT_PPL_THRESHOLD],
+        color=target_green,
+        alpha=0.12,
+        linewidth=0,
+        zorder=0,
+    )
+    ax.axvline(1.0, color="#666666", linestyle=":", linewidth=1.0, zorder=1)
+    ax.axvline(SPEEDUP_TARGET, color="#2E7D32", linestyle="--", linewidth=1.2, zorder=1)
+    ax.axhline(PERCENT_PPL_THRESHOLD, color="#2E7D32", linestyle="--", linewidth=1.2, zorder=1)
+
+    label_specs = {
+        "dense": (8, -12, "left", "center"),
+        "activation_aware_svd_r1024": (10, 12, "left", "bottom"),
+        "truncated_svd_r1024": (0, 12, "center", "bottom"),
+        "activation_aware_svd_r1536": (10, 10, "left", "bottom"),
+        "truncated_svd_r1536": (10, 12, "left", "bottom"),
+        "activation_aware_svd_r1536_layers0_7": (-8, 12, "right", "bottom"),
     }
-    halign = {
-        "dense": "left",
-        "activation_aware_svd_r1024": "left",
-        "truncated_svd_r1024": "left",
-        "activation_aware_svd_r1536": "left",
-        "truncated_svd_r1536": "left",
-        "activation_aware_svd_r1536_layers0_7": "right",
-    }
+
     for cid in CONDITION_ORDER:
         row = release[cid]
         color = CONDITION_COLORS[cid]
@@ -3378,114 +3338,142 @@ def _render_main_figure(analysis: Mapping[str, Any], svg_path: Path, png_path: P
         x8 = float(row["wall_speedup_batch8"])
         x8_lo = float(row["wall_speedup_batch8_ci95_low"])
         x8_hi = float(row["wall_speedup_batch8_ci95_high"])
-        spread1 = _as_bool(row["wall_speedup_batch1_spread_above_5pct"])
-        spread8 = _as_bool(row["wall_speedup_batch8_spread_above_5pct"])
         if cid == DENSE_CONDITION:
-            ax.scatter([x1], [y], marker="*", s=150, color=color, zorder=5)
+            ax.scatter([x1], [y], marker="*", s=165, color=color, zorder=6)
         else:
+            # Quality (vertical article-bootstrap CI) drawn once per condition; both
+            # batch markers share the same test-quality point and interval.
+            ax.errorbar(
+                [x1],
+                [y],
+                yerr=[[max(0.0, y - y_lo)], [max(0.0, y_hi - y)]],
+                fmt="none",
+                ecolor=color,
+                elinewidth=1.2,
+                capsize=5.0,
+                capthick=1.2,
+                alpha=0.95,
+                zorder=2,
+            )
+            # Timing (horizontal block-bootstrap CIs) for each batch separately.
             ax.errorbar(
                 [x1],
                 [y],
                 xerr=[[x1 - x1_lo], [x1_hi - x1]],
-                yerr=[[max(0.0, y - y_lo)], [max(0.0, y_hi - y)]],
-                fmt="o",
-                markersize=7.6,
-                markerfacecolor=color,
-                markeredgecolor=color,
+                fmt="none",
                 ecolor=color,
-                elinewidth=1.3,
-                capsize=3.0,
-                zorder=4,
+                elinewidth=1.35,
+                capsize=5.0,
+                capthick=1.35,
+                zorder=3,
             )
             ax.errorbar(
                 [x8],
                 [y],
                 xerr=[[x8 - x8_lo], [x8_hi - x8]],
-                fmt="D",
-                markersize=7.0,
-                markerfacecolor="white",
-                markeredgecolor=color,
+                fmt="none",
                 ecolor=color,
-                elinewidth=1.0,
-                capsize=2.5,
+                elinewidth=1.05,
+                capsize=4.8,
+                capthick=1.05,
+                alpha=0.8,
+                zorder=3,
+            )
+            ax.plot(
+                [x1],
+                [y],
+                marker="o",
+                markersize=5.6,
+                markerfacecolor=color,
+                markeredgecolor=color,
                 linestyle="none",
                 zorder=5,
             )
-        dx, dy = offsets[cid]
-        mark = ""
-        if spread1 or spread8:
-            mark = " *"
+            ax.plot(
+                [x8],
+                [y],
+                marker="D",
+                markersize=5.2,
+                markerfacecolor="white",
+                markeredgecolor=color,
+                markeredgewidth=1.25,
+                linestyle="none",
+                zorder=5,
+            )
+            # Short direct labels, rounded for display; full precision is in tables.
+            dx, dy, ha, va = label_specs[cid]
+            pct_text = f"{y:+.1f}%" if abs(y) < 100.0 else f"{y:+.0f}%"
+            ax.annotate(
+                f"{CONDITION_SHORT_LABELS[cid]} ({pct_text})",
+                xy=(x1, y),
+                xytext=(dx, dy),
+                textcoords="offset points",
+                ha=ha,
+                va=va,
+                fontsize=8.2,
+                color=color,
+                zorder=7,
+            )
         if cid == DENSE_CONDITION:
-            label = "Dense (reference)\n0% | 1.000x both batches"
-        else:
-            label = f"{CONDITION_SHORT_LABELS[cid].replace(chr(10), ' ')}\n{y:+.4f}% | b1 {x1:.4f}x, b8 {x8:.4f}x{mark}"
-        ax.annotate(
-            label,
-            xy=(x1, y),
-            xytext=(dx, dy),
-            textcoords="offset points",
-            fontsize=7.1,
-            color=color,
-            ha=halign[cid],
-            va="center",
-            zorder=6,
-        )
+            ax.annotate(
+                "Dense",
+                xy=(x1, y),
+                xytext=(8, -12),
+                textcoords="offset points",
+                ha="left",
+                va="center",
+                fontsize=8.2,
+                color=color,
+                zorder=7,
+            )
+
     ax.set_yscale("symlog", linthresh=5.0, linscale=1.2)
-    ax.set_ylim(-1.0, 25000.0)
-    ax.set_xlim(0.885, 1.085)
+    ax.set_ylim(y_min, y_max)
+    ax.set_xlim(x_min, x_max)
     ax.set_yticks([0.0, 2.5, 5.0, 10.0, 50.0, 200.0, 1000.0, 4000.0])
     ax.set_yticklabels(["0%", "+2.5%", "+5%", "+10%", "+50%", "+200%", "+1000%", "+4000%"])
-    ax.set_xlabel("Synchronized wall request speedup (dense time / variant time; ratio of sums)")
-    ax.set_ylabel("Held-out test relative perplexity change vs dense (symlog %)")
-    ax.set_title("Practical target: test quality vs validation-prompt request speed", fontsize=10)
-    ax.grid(alpha=0.25, which="major")
-    ax.text(
-        0.985,
-        0.965,
-        "Green dashed: 1.05x speed target\nRed dashed: +5% test PPL target",
-        transform=ax.transAxes,
-        ha="right",
-        va="top",
-        fontsize=7.2,
-        color="#333333",
-        bbox={"facecolor": "white", "edgecolor": "#999999", "alpha": 0.9},
+    ax.tick_params(axis="both", labelsize=8.5)
+    ax.set_xlabel("Synchronized wall request speedup (dense / variant; ratio of sums)", fontsize=9.2)
+    ax.set_ylabel("Held-out test relative perplexity change vs dense (symlog %)", fontsize=9.2)
+    ax.set_title(
+        "Held-out test quality vs validation-prompt request speed\nPythia-1B, one NVIDIA A10, BF16; batches 1 and 8",
+        fontsize=10.5,
     )
+    ax.grid(alpha=0.22, which="major")
 
     legend_handles = [
-        Line2D([], [], marker="o", color="none", markerfacecolor="0.3", markeredgecolor="0.3", markersize=7, label="batch 1 (primary), filled"),
-        Line2D([], [], marker="D", color="none", markerfacecolor="white", markeredgecolor="0.3", markersize=7, label="batch 8, open"),
-        Line2D([], [], color="0.3", linestyle="-", linewidth=1.2, label="horizontal bars: 95% block CI (timing)"),
-        Line2D([], [], color="0.3", linestyle="-", linewidth=1.2, label="vertical bars: 95% article CI (test PPL)"),
-        Line2D([], [], color="0.3", linestyle="none", label="* >5% within-run block spread"),
-        Line2D([], [], color="#2ca02c", linestyle="--", linewidth=1.2, label="1.05x speed target"),
-        Line2D([], [], color="#d62728", linestyle="--", linewidth=1.2, label="+5% test PPL target"),
+        Line2D([], [], marker="o", color="none", markerfacecolor="0.3", markeredgecolor="0.3", markersize=6.2, label="Batch 1 (primary)"),
+        Line2D([], [], marker="D", color="none", markerfacecolor="white", markeredgecolor="0.3", markeredgewidth=1.2, markersize=5.8, label="Batch 8"),
+        Line2D([], [], marker="*", color="none", markerfacecolor="#222222", markeredgecolor="#222222", markersize=9, label="Dense reference (both batches: 1.000x, 0%)"),
+        Line2D([], [], color="0.3", marker="|", markersize=8, linestyle="-", linewidth=1.2, label="95% block CI (wall speedup)"),
+        Line2D([], [], color="0.3", marker="_", markersize=8, linestyle="-", linewidth=1.2, label="95% article CI (test PPL)"),
+        Line2D([], [], color="#2E7D32", linestyle="--", linewidth=1.2, label="Thresholds: 1.05x speed, +5% PPL"),
+        Patch(facecolor=target_green, alpha=0.12, edgecolor="none", label="Joint speed/quality target (≥1.05x and ≤+5% PPL)"),
     ]
     fig.legend(
         handles=legend_handles,
         loc="lower center",
-        bbox_to_anchor=(0.5, 0.105),
-        ncol=4,
-        fontsize=7.0,
+        bbox_to_anchor=(0.5, 0.095),
+        ncol=3,
+        fontsize=7.4,
         frameon=False,
-    )
-    fig.suptitle(
-        "Low-rank MLP expansion factorization on Pythia-1B (one NVIDIA A10, BF16)",
-        fontsize=11.5,
+        columnspacing=1.2,
+        handlelength=2.0,
     )
     fig.text(
         0.5,
-        0.062,
-        "Quality: held-out WikiText-2 Raw test (teacher forcing, SDPA, FP32 log-probs, FP64 sums). Timing: validation-prompt eager-attention generation with KV cache, one timing job, five within-job blocks; NOT a test timing.",
+        0.052,
+        "AA = activation-aware SVD; T = truncated SVD; partial = AA 1536 on blocks 0-7 only (selected on validation).",
         ha="center",
-        fontsize=7.0,
+        fontsize=7.4,
         color="0.25",
     )
     fig.text(
         0.5,
-        0.024,
-        "Speedup = dense time / variant time for synchronized wall request latency. Intervals describe article and within-run block variation, not hardware/model-run replication.",
+        0.018,
+        "Quality: held-out test (teacher forcing, SDPA). Timing: validation prompts (eager attention, KV cache; one job, five blocks), not test-set timing.",
         ha="center",
-        fontsize=7.0,
+        fontsize=7.1,
         color="0.35",
     )
     svg_path.parent.mkdir(parents=True, exist_ok=True)
@@ -3496,6 +3484,84 @@ def _render_main_figure(analysis: Mapping[str, Any], svg_path: Path, png_path: P
         fig.savefig(png_path, dpi=250, facecolor="white")
     plt.close(fig)
 
+
+def _render_h3_figure(analysis: Mapping[str, Any], svg_path: Path, png_path: Path | None = None) -> None:
+    """Separate paired H3 contrast chart; notes live below the axes, not over markers."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import numpy as np
+
+    fig, ax = plt.subplots(figsize=(6.8, 4.2))
+    fig.subplots_adjust(left=0.17, right=0.97, top=0.80, bottom=0.27)
+    h3_rows = analysis["h3_rows"]
+    x = np.arange(len(h3_rows))
+    deltas = np.array([float(row["point_nll_delta_activation_minus_truncated"]) for row in h3_rows])
+    lows = np.array([float(row["ci95_low"]) for row in h3_rows])
+    highs = np.array([float(row["ci95_high"]) for row in h3_rows])
+    yerr = np.vstack([deltas - lows, highs - deltas])
+    ax.axhline(0.0, color="black", linestyle="--", linewidth=1.0, zorder=1)
+    ax.errorbar(
+        x,
+        deltas,
+        yerr=yerr,
+        fmt="none",
+        color="#0072B2",
+        ecolor="#0072B2",
+        elinewidth=1.7,
+        capsize=6,
+        capthick=1.7,
+        zorder=2,
+    )
+    ax.plot(x, deltas, marker="o", markersize=7, color="#0072B2", linestyle="none", zorder=3)
+    for xi, delta, low, high in zip(x, deltas, lows, highs):
+        above = delta < -2.0
+        ax.annotate(
+            f"{delta:.3f}\n[{low:.3f}, {high:.3f}]",
+            xy=(xi, delta),
+            xytext=(0, 16) if above else (0, -34),
+            textcoords="offset points",
+            ha="center",
+            va="bottom" if above else "top",
+            fontsize=8.5,
+        )
+    ax.set_xticks(x)
+    ax.set_xticklabels([f"Rank {int(row['rank'])}\n(AA - T)" for row in h3_rows], fontsize=9)
+    ax.set_xlim(-0.55, 1.55)
+    ax.set_ylim(-4.0, 0.75)
+    ax.set_ylabel("Paired NLL difference, AA - T (nats/token)", fontsize=9.3)
+    ax.set_title(
+        "H3: activation-aware vs truncated SVD at equal rank\nHeld-out WikiText-2 Raw test (62 articles, 287,215 targets)",
+        fontsize=10,
+    )
+    ax.grid(axis="y", alpha=0.25)
+    ax.tick_params(axis="y", labelsize=8.5)
+    fig.text(
+        0.5,
+        0.055,
+        "Negative values favor activation-aware SVD. Bars: 95% paired whole-article bootstrap CI (5,000 draws, seed 2027).",
+        ha="center",
+        fontsize=7.0,
+        color="0.25",
+    )
+    fig.text(
+        0.5,
+        0.018,
+        "Ranks are reported separately; no pooling.",
+        ha="center",
+        fontsize=7.0,
+        color="0.25",
+    )
+    svg_path.parent.mkdir(parents=True, exist_ok=True)
+    matplotlib.rcParams["svg.hashsalt"] = "low-rank-study-v1"
+    fig.savefig(svg_path, format="svg", metadata={"Date": None})
+    if png_path is not None:
+        png_path.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(png_path, dpi=250, facecolor="white")
+    plt.close(fig)
+
+
 def _render_gain_disappearance_figure(analysis: Mapping[str, Any], svg_path: Path, png_path: Path | None) -> None:
     import matplotlib
 
@@ -3505,13 +3571,13 @@ def _render_gain_disappearance_figure(analysis: Mapping[str, Any], svg_path: Pat
     import numpy as np
 
     levels = [
-        ("isolated_projection_layer_aggregated", "Isolated projection replay\n(layer-aggregated, 16 layers)"),
-        ("block8_replay", "Block-8 module replay\n(single GPTNeoX block)"),
+        ("isolated_projection_layer_aggregated", "Isolated projection replay\n(all 16 layers, aggregated)"),
+        ("block8_replay", "Block-8 replay\n(block 8 only)"),
         ("predicted_full_phase_amdahl", "Predicted full phase\n(saved Amdahl point)"),
         ("observed_full_phase", "Measured full phase\n(CUDA event ratio of sums)"),
         ("observed_wall_request", "Measured synchronized wall request\n(whole-request ratio of sums)"),
     ]
-    cases = [(1, "decode", "AA r=1024, batch 1 decode"), (8, "prefill", "AA r=1024, batch 8 prefill")]
+    cases = [(1, "decode", "AA 1024, batch 1 decode"), (8, "prefill", "AA 1024, batch 8 prefill")]
     level_colors = {
         "isolated_projection_layer_aggregated": "#1f77b4",
         "block8_replay": "#2ca02c",
@@ -3552,7 +3618,7 @@ def _render_gain_disappearance_figure(analysis: Mapping[str, Any], svg_path: Pat
                     elinewidth=1.5,
                     capsize=4,
                 )
-                text = f"{speedup:.4f}x  [{low:.4f}, {high:.4f}]"
+                text = f"{speedup:.3f}x  [{low:.3f}, {high:.3f}]"
                 if level == "isolated_projection_layer_aggregated":
                     ax.annotate(
                         text,
@@ -3578,7 +3644,7 @@ def _render_gain_disappearance_figure(analysis: Mapping[str, Any], svg_path: Pat
             else:
                 ax.scatter([speedup], [yi], marker="D", s=65, color=color, zorder=4)
                 ax.annotate(
-                    f"{speedup:.4f}x",
+                    f"{speedup:.3f}x",
                     xy=(speedup, yi),
                     xytext=(8, 0),
                     textcoords="offset points",
@@ -3598,35 +3664,13 @@ def _render_gain_disappearance_figure(analysis: Mapping[str, Any], svg_path: Pat
         ax.set_xlabel("Speedup (dense time / variant time; ratio of sums)")
         ax.set_title(title, fontsize=10)
         ax.grid(axis="x", alpha=0.25)
-        if batch == 8 and phase == "prefill":
-            ax.text(
-                0.98,
-                0.04,
-                "Phase gain survives (1.0886x > 1)\nbut whole request slows (0.9197x < 1)",
-                transform=ax.transAxes,
-                ha="right",
-                va="bottom",
-                fontsize=7.2,
-                bbox={"facecolor": "#fff7e6", "edgecolor": "#cc9900", "alpha": 0.95},
-            )
-        else:
-            ax.text(
-                0.98,
-                0.04,
-                "Isolated projection is faster (1.4609x),\nbut block, predicted/measured full model\nand request are at or below parity",
-                transform=ax.transAxes,
-                ha="right",
-                va="bottom",
-                fontsize=7.2,
-                bbox={"facecolor": "#eef5ff", "edgecolor": "#4477aa", "alpha": 0.95},
-            )
     handles = [
         Line2D([], [], color="#555555", linestyle=":", linewidth=1.0, label="parity (1.0x)"),
         Line2D([], [], color="#2ca02c", linestyle="--", linewidth=1.1, label="1.05x request target"),
     ]
     fig.legend(handles=handles, loc="lower center", bbox_to_anchor=(0.5, 0.115), ncol=2, fontsize=7.2, frameon=False)
     fig.suptitle(
-        "Where a local projection gain disappears: activation-aware SVD rank 1,024 on one NVIDIA A10 (BF16, eager attention)",
+        "Where a local projection gain disappears: AA 1024 on one NVIDIA A10 (BF16, eager attention)",
         fontsize=10.5,
     )
     fig.text(
@@ -3667,8 +3711,8 @@ def _render_local_error_figure(analysis: Mapping[str, Any], svg_path: Path, png_
     fig, axes = plt.subplots(1, 2, figsize=(11.5, 4.2), gridspec_kw={"width_ratios": [1.45, 1.0]})
     fig.subplots_adjust(left=0.08, right=0.985, top=0.83, bottom=0.26, wspace=0.28)
     ax = axes[0]
-    ax.plot(layers, aa, marker="o", markersize=4.5, color="#1f77b4", linewidth=1.4, label="AA r=1024")
-    ax.plot(layers, tt, marker="s", markersize=4.2, color="#d62728", linewidth=1.4, label="T r=1536")
+    ax.plot(layers, aa, marker="o", markersize=4.5, color="#0072B2", linewidth=1.4, label="AA 1024")
+    ax.plot(layers, tt, marker="s", markersize=4.2, color="#C0392B", linewidth=1.4, label="T 1536")
     ax.set_yscale("log")
     ax.set_xticks(layers)
     ax.set_xlabel("Transformer layer index")
@@ -3679,7 +3723,7 @@ def _render_local_error_figure(analysis: Mapping[str, Any], svg_path: Path, png_
     ax.text(
         0.98,
         0.04,
-        "AA r=1024 lower in 5/16 layers (0, 1, 3, 6, 7)\nT r=1536 lower in 11/16 layers\nMedian: AA 0.02680 vs T 0.02028",
+        "AA 1024 lower in 5/16 layers (0, 1, 3, 6, 7)\nT 1536 lower in 11/16 layers\nMedian: AA 0.0268 vs T 0.0203",
         transform=ax.transAxes,
         ha="right",
         va="bottom",
@@ -3704,8 +3748,8 @@ def _render_local_error_figure(analysis: Mapping[str, Any], svg_path: Path, png_
     ]
     x = np.arange(len(labels))
     width = 0.34
-    ax.bar(x - width / 2, aa_vals, width, color="#1f77b4", label="AA r=1024")
-    ax.bar(x + width / 2, tt_vals, width, color="#d62728", label="T r=1536")
+    ax.bar(x - width / 2, aa_vals, width, color="#0072B2", label="AA 1024")
+    ax.bar(x + width / 2, tt_vals, width, color="#C0392B", label="T 1536")
     for xi, a, b in zip(x, aa_vals, tt_vals):
         ax.text(xi - width / 2, a + 0.06, f"{a:.3f}", ha="center", fontsize=7.0)
         ax.text(xi + width / 2, b + 0.06, f"{b:.3f}", ha="center", fontsize=7.0)
@@ -3713,7 +3757,7 @@ def _render_local_error_figure(analysis: Mapping[str, Any], svg_path: Path, png_
     ax.set_xticklabels(labels, fontsize=7.6)
     ax.set_ylim(0.0, max(tt_vals) * 1.22)
     ax.set_ylabel("Mean NLL (nats/token)")
-    ax.set_title("AA r=1024 has larger local error in most layers\nyet much lower full-model NLL", fontsize=9.5)
+    ax.set_title("AA 1024 has larger local error in most layers\nyet much lower full-model NLL", fontsize=9.5)
     ax.grid(axis="y", alpha=0.25)
     ax.text(
         0.02,
@@ -4244,6 +4288,7 @@ def write_public_outputs(
 
     png_root = Path(png_dir) if png_dir is not None and str(png_dir) != "" else None
     main_svg = figure_dir / "study_overview.svg"
+    h3_svg = figure_dir / "h3_contrasts.svg"
     gain_svg = figure_dir / "gain_disappearance.svg"
     local_svg = figure_dir / "local_error_counterexample.svg"
     _render_main_figure(
@@ -4251,21 +4296,14 @@ def write_public_outputs(
         main_svg,
         (png_root / "low_rank_study_main_preview.png") if png_root is not None else None,
     )
-    _render_gain_disappearance_figure(
-        analysis,
-        gain_svg,
-        (png_root / "low_rank_study_gain_disappearance.png") if png_root is not None else None,
-    )
-    _render_local_error_figure(
-        analysis,
-        local_svg,
-        (png_root / "low_rank_study_local_error.png") if png_root is not None else None,
-    )
+    _render_h3_figure(analysis, h3_svg, None)
+    _render_gain_disappearance_figure(analysis, gain_svg, None)
+    _render_local_error_figure(analysis, local_svg, None)
     return {
         "data_dir": str(data),
         "results_dir": str(results),
         "tables_written": len(tables),
-        "figures_written": 3,
+        "figures_written": 4,
         "png_preview_dir": str(png_root) if png_root is not None else None,
         "all_checks_passed": verification["all_checks_passed"],
         "reference_checks_passed": verification["reference_checks_passed"],

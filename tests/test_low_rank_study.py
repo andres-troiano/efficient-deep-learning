@@ -175,10 +175,12 @@ def test_public_build_cli_in_isolated_temp_tree_and_verify_detects_mismatch(tmp_
     assert (results_dir / "tables" / "h4_compressed_prediction_error_summary.csv").is_file()
     assert (results_dir / "verification.json").is_file()
     assert (results_dir / "figures" / "study_overview.svg").is_file()
+    assert (results_dir / "figures" / "h3_contrasts.svg").is_file()
     assert (results_dir / "figures" / "gain_disappearance.svg").is_file()
     assert (results_dir / "figures" / "local_error_counterexample.svg").is_file()
     assert (png_dir / "low_rank_study_main_preview.png").is_file()
     assert (png_dir / "low_rank_study_main_preview.png").stat().st_size > 10000
+    assert [path.name for path in png_dir.glob("*.png")] == ["low_rank_study_main_preview.png"]
     assert len(list((results_dir / "tables").iterdir())) == 23
     verification = json.loads((results_dir / "verification.json").read_text(encoding="utf-8"))
     assert verification["all_checks_passed"] is True
@@ -211,7 +213,7 @@ def test_public_build_does_not_call_private_extractor(monkeypatch: pytest.Monkey
         png_dir=tmp_path / "png",
     )
     assert result["tables_written"] == 23
-    assert result["figures_written"] == 3
+    assert result["figures_written"] == 4
 
 
 def test_public_links_and_hygiene() -> None:
@@ -220,7 +222,13 @@ def test_public_links_and_hygiene() -> None:
     assert "First study" in root_readme
     assert "results/low_rank_study/README.md" in root_readme
     assert "experiments/low_rank_study.py build" in root_readme
-    for source in (PUBLIC_ROOT / "README.md", REPO_ROOT / "README.md"):
+    methods = (PUBLIC_ROOT / "methods.md").read_text(encoding="utf-8")
+    assert "results/low_rank_study/README.md" in root_readme
+    assert "methods.md" in readme
+    assert "figures/h3_contrasts.svg" in readme
+    assert "Low_Rank_Study_README" not in readme
+    assert "SVD-LLM" in readme and "SVD-LLM" in methods
+    for source in (PUBLIC_ROOT / "README.md", PUBLIC_ROOT / "methods.md", REPO_ROOT / "README.md"):
         text = source.read_text(encoding="utf-8")
         for match in re.findall(r"\]\(([^)]+)\)", text):
             if match.startswith(("http://", "https://", "#")):
@@ -229,7 +237,12 @@ def test_public_links_and_hygiene() -> None:
             assert target.exists(), f"missing link {match!r} in {source}"
     forbidden = ["/Users/", "andrestroiano", "internal/", "artifacts/", "202701", "ap-", "modal_", "M2.", "M2 ", "M1 "]
     check_paths = (
-        [PUBLIC_ROOT / "README.md", PUBLIC_SCRIPT, REPO_ROOT / "src" / "efficient_deep_learning" / "low_rank_study.py"]
+        [
+            PUBLIC_ROOT / "README.md",
+            PUBLIC_ROOT / "methods.md",
+            PUBLIC_SCRIPT,
+            REPO_ROOT / "src" / "efficient_deep_learning" / "low_rank_study.py",
+        ]
         + list(PUBLIC_DATA.glob("*"))
         + list(PUBLIC_TABLES.glob("*"))
     )
